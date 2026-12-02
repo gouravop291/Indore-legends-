@@ -252,6 +252,7 @@ interface ScheduledMatch {
   tossDecision: "BAT" | "BOWL" | "";
   checklist: ChecklistItem[];
   turfRules?: TurfRules;
+  isTestMatch?: boolean;
 }
 
 interface InningsBatterStat {
@@ -341,6 +342,7 @@ interface LiveMatch {
   firstInningsPartnerships?: PartnershipEntry[];
   bowlerSide?: "Over" | "Around";
   powerplayOvers?: number;
+  isTestMatch?: boolean;
 }
 
 interface CompletedMatch {
@@ -4097,7 +4099,10 @@ function AuctionRoomView({
   onSaveCaptainCarryover,
   onOpenCaptainWheel,
   onAwardAuctionMvp,
+  onSoldHistoryChange,
   onAddAuctionPlayer,
+  voiceBidCommand,
+  onClearVoiceBid,
   onLoadTeamsToMatch,
   onOpenDj,
   onPlayWalkout,
@@ -4114,7 +4119,10 @@ function AuctionRoomView({
   onSaveCaptainCarryover: (updates: Record<string, number>) => void;
   onOpenCaptainWheel: () => void;
   onAwardAuctionMvp: (playerId: string, mvpPts: number) => void;
+  onSoldHistoryChange?: (records: AuctionSoldRecord[]) => void;
   onAddAuctionPlayer: (name: string, jerseyNo: number, role: PlayerRole) => Player;
+  voiceBidCommand?: { id: string; amount: number; playerId: string } | null;
+  onClearVoiceBid?: () => void;
   onLoadTeamsToMatch: (teamAName: string, teamAIds: string[], teamBName: string, teamBIds: string[], teamACaptain?: string, teamBCaptain?: string) => void;
   onOpenDj: () => void;
   onPlayWalkout: (url: string, label: string) => void;
@@ -4587,6 +4595,7 @@ function AuctionRoomView({
 
     setTeams(updatedTeams);
     setSoldHistory(nextSoldHistory);
+    onSoldHistoryChange?.(nextSoldHistory);
     setBidLog(nextLog);
     setRtmPending(null);
     onAwardAuctionMvp(currentItem.player.id, mvpAwarded);
@@ -4968,6 +4977,25 @@ function AuctionRoomView({
     }
     finalizeSale(highestTeamId, currentBid, false);
   };
+
+  useEffect(() => {
+    if (!voiceBidCommand || phase !== "live" || !currentItem || stampOverlay || rtmPending) return;
+    const capTeam =
+      teams.find((t) => t.captainId === voiceBidCommand.playerId) ||
+      (isMiddleman ? teams[0] : null);
+    if (!capTeam) {
+      onClearVoiceBid?.();
+      return;
+    }
+    const targetBid = Math.max(currentItem.basePrice, voiceBidCommand.amount);
+    if (targetBid > capTeam.purse) {
+      onClearVoiceBid?.();
+      return;
+    }
+    const delta = highestTeamId === "" ? Math.max(0, targetBid - currentItem.basePrice) : Math.max(1, targetBid - currentBid);
+    placeBid(capTeam.id, delta, false);
+    onClearVoiceBid?.();
+  }, [voiceBidCommand, phase, currentItem, teams, highestTeamId, currentBid, stampOverlay, rtmPending, isMiddleman]);
 
   const placeBid = (teamId: string, increment: number, allIn = false) => {
     if (!currentItem || stampOverlay || rtmPending) return;
@@ -7662,6 +7690,3498 @@ function SmartTvScoreboardModal({
   );
 }
 
+
+interface FielderSlot {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  playerName: string;
+  isInnerRing: boolean;
+}
+
+const DEFAULT_FIELD_SLOTS: FielderSlot[] = [
+  { id: "wk", label: "WK", x: 180, y: 266, playerName: "Wicket-Keeper", isInnerRing: true },
+  { id: "bwl", label: "BWL", x: 180, y: 102, playerName: "Bowler", isInnerRing: true },
+  { id: "slip", label: "1st Slip", x: 152, y: 262, playerName: "Slip Fielder", isInnerRing: true },
+  { id: "point", label: "Point", x: 96, y: 215, playerName: "Point", isInnerRing: true },
+  { id: "cover", label: "Extra Cover", x: 102, y: 162, playerName: "Cover", isInnerRing: true },
+  { id: "midoff", label: "Mid-Off", x: 146, y: 118, playerName: "Mid-Off", isInnerRing: true },
+  { id: "midon", label: "Mid-On", x: 214, y: 118, playerName: "Mid-On", isInnerRing: true },
+  { id: "midwkt", label: "Mid-Wicket", x: 258, y: 168, playerName: "Mid-Wicket", isInnerRing: true },
+  { id: "sqleg", label: "Sq. Leg", x: 264, y: 218, playerName: "Square Leg", isInnerRing: true },
+  { id: "longoff", label: "Long-Off", x: 116, y: 44, playerName: "Long-Off", isInnerRing: false },
+  { id: "deepmid", label: "Deep Mid-Wkt", x: 308, y: 142, playerName: "Deep Mid", isInnerRing: false },
+];
+
+function TacticalFieldPlannerModal({
+  players,
+  liveMatch,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  liveMatch: LiveMatch | null;
+  clubName: string;
+  onClose: () => void;
+}) {
+  const activeFielders = liveMatch?.bowlingPlayers?.length
+    ? liveMatch.bowlingPlayers
+    : players.map((p) => p.name);
+
+  const [presetName, setPresetName] = useState<string>("Powerplay Attack");
+  const [batterHand, setBatterHand] = useState<"RHB" | "LHB">("RHB");
+  const [bowlingAngle, setBowlingAngle] = useState<"Over" | "Around">("Over");
+  const [selectedSlotId, setSelectedSlotId] = useState<string>("cover");
+  const [copiedPlan, setCopiedPlan] = useState<boolean>(false);
+  const [slots, setSlots] = useState<FielderSlot[]>(() =>
+    DEFAULT_FIELD_SLOTS.map((s, idx) => ({
+      ...s,
+      playerName: activeFielders[idx % Math.max(1, activeFielders.length)] || s.playerName,
+    }))
+  );
+
+  const applyPreset = (name: string) => {
+    setPresetName(name);
+    playStadiumSfx("tick");
+    const coordsMap: Record<string, { x: number; y: number; inner: boolean }[]> = {
+      "Powerplay Attack": [
+        { x: 180, y: 266, inner: true },
+        { x: 180, y: 102, inner: true },
+        { x: 152, y: 262, inner: true },
+        { x: 96, y: 215, inner: true },
+        { x: 102, y: 162, inner: true },
+        { x: 146, y: 118, inner: true },
+        { x: 214, y: 118, inner: true },
+        { x: 258, y: 168, inner: true },
+        { x: 264, y: 218, inner: true },
+        { x: 116, y: 44, inner: false },
+        { x: 308, y: 142, inner: false },
+      ],
+      "Death Yorker Ring": [
+        { x: 180, y: 266, inner: true },
+        { x: 180, y: 102, inner: true },
+        { x: 128, y: 318, inner: false },
+        { x: 64, y: 222, inner: false },
+        { x: 56, y: 136, inner: false },
+        { x: 124, y: 42, inner: false },
+        { x: 236, y: 42, inner: false },
+        { x: 306, y: 136, inner: false },
+        { x: 298, y: 222, inner: false },
+        { x: 144, y: 138, inner: true },
+        { x: 218, y: 142, inner: true },
+      ],
+      "Spin Choke Trap": [
+        { x: 180, y: 266, inner: true },
+        { x: 180, y: 102, inner: true },
+        { x: 156, y: 258, inner: true },
+        { x: 138, y: 226, inner: true },
+        { x: 108, y: 164, inner: true },
+        { x: 148, y: 116, inner: true },
+        { x: 212, y: 116, inner: true },
+        { x: 232, y: 186, inner: true },
+        { x: 234, y: 236, inner: true },
+        { x: 112, y: 44, inner: false },
+        { x: 296, y: 126, inner: false },
+      ],
+      "Off-Side Corridor": [
+        { x: 180, y: 266, inner: true },
+        { x: 180, y: 102, inner: true },
+        { x: 152, y: 262, inner: true },
+        { x: 132, y: 256, inner: true },
+        { x: 88, y: 212, inner: true },
+        { x: 84, y: 164, inner: true },
+        { x: 132, y: 116, inner: true },
+        { x: 56, y: 138, inner: false },
+        { x: 116, y: 44, inner: false },
+        { x: 224, y: 124, inner: true },
+        { x: 274, y: 186, inner: true },
+      ],
+    };
+    const chosen = coordsMap[name] || coordsMap["Powerplay Attack"];
+    setSlots((prev) =>
+      prev.map((sl, i) => ({
+        ...sl,
+        x: chosen[i]?.x ?? sl.x,
+        y: chosen[i]?.y ?? sl.y,
+        isInnerRing: chosen[i]?.inner ?? sl.isInnerRing,
+      }))
+    );
+  };
+
+  const selectedSlot = slots.find((s) => s.id === selectedSlotId) || slots[0];
+  const boundaryCount = slots.filter((s) => !s.isInnerRing).length;
+  const innerCount = slots.length - boundaryCount;
+
+  const shareFieldSummary = () => {
+    const lines = [
+      `🎯 ${clubName} TACTICAL FIELD PLAN`,
+      `Preset: ${presetName} | Batter: ${batterHand} | Bowler: ${bowlingAngle} the Wicket`,
+      `Ring Split: ${innerCount} Inside Circle • ${boundaryCount} Boundary Riders`,
+      "",
+      ...slots.map((s) => `• ${s.label}: ${s.playerName}`),
+    ].join("\n");
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      navigator.clipboard.writeText(lines).catch(() => {});
+    }
+    setCopiedPlan(true);
+    window.setTimeout(() => setCopiedPlan(false), 1800);
+  };
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#34d399", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • CAPTAIN TACTICS BOARD
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🎯 Interactive Field &amp; Bowling Planner</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-4" style={{ gap: 5, marginBottom: 10 }}>
+          {["Powerplay Attack", "Death Yorker Ring", "Spin Choke Trap", "Off-Side Corridor"].map((pName) => (
+            <button
+              key={pName}
+              type="button"
+              className={"il-btn " + (presetName === pName ? "il-btn-gold" : "")}
+              style={{ padding: "6px 4px", fontSize: 10 }}
+              onClick={() => applyPreset(pName)}
+            >
+              {pName.split(" ")[0]}
+            </button>
+          ))}
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 8, marginBottom: 10 }}>
+          <div style={{ display: "flex", gap: 4 }}>
+            <button
+              type="button"
+              className={"il-btn " + (batterHand === "RHB" ? "il-btn-primary" : "")}
+              style={{ flex: 1, padding: "5px 6px", fontSize: 11 }}
+              onClick={() => setBatterHand("RHB")}
+            >
+              Right-Hand Batter
+            </button>
+            <button
+              type="button"
+              className={"il-btn " + (batterHand === "LHB" ? "il-btn-primary" : "")}
+              style={{ flex: 1, padding: "5px 6px", fontSize: 11 }}
+              onClick={() => setBatterHand("LHB")}
+            >
+              Left-Hand Batter
+            </button>
+          </div>
+          <div style={{ display: "flex", gap: 4 }}>
+            <button
+              type="button"
+              className={"il-btn " + (bowlingAngle === "Over" ? "il-btn-emerald" : "")}
+              style={{ flex: 1, padding: "5px 6px", fontSize: 11 }}
+              onClick={() => setBowlingAngle("Over")}
+            >
+              Over Wicket
+            </button>
+            <button
+              type="button"
+              className={"il-btn " + (bowlingAngle === "Around" ? "il-btn-emerald" : "")}
+              style={{ flex: 1, padding: "5px 6px", fontSize: 11 }}
+              onClick={() => setBowlingAngle("Around")}
+            >
+              Around Wicket
+            </button>
+          </div>
+        </div>
+
+        <div style={{ background: "rgba(2,6,23,0.9)", borderRadius: 16, padding: 10, border: "1px solid rgba(52,211,153,0.45)", marginBottom: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "#cbd5e1", marginBottom: 4 }}>
+            <span>Tap any fielder dot to assign player</span>
+            <span>
+              Inside: <strong style={{ color: "#38bdf8" }}>{innerCount}</strong> • Boundary:{" "}
+              <strong style={{ color: "#fbbf24" }}>{boundaryCount}</strong>
+            </span>
+          </div>
+          <svg viewBox="0 0 360 360" style={{ width: "100%", maxHeight: 300, display: "block", margin: "0 auto" }}>
+            <circle cx="180" cy="180" r="170" fill="#064e3b" stroke="#34d399" strokeWidth="3" />
+            <circle cx="180" cy="180" r="138" fill="#047857" opacity="0.55" />
+            <circle cx="180" cy="180" r="96" fill="none" stroke="rgba(255,255,255,0.45)" strokeWidth="1.5" strokeDasharray="5 4" />
+            <rect x="168" y="122" width="24" height="116" rx="3" fill="#fde68a" stroke="#b45309" strokeWidth="1.5" />
+            <line x1="165" y1="134" x2="195" y2="134" stroke="#ffffff" strokeWidth="1.5" />
+            <line x1="165" y1="226" x2="195" y2="226" stroke="#ffffff" strokeWidth="1.5" />
+            <line
+              x1={bowlingAngle === "Over" ? "174" : "186"}
+              y1="126"
+              x2={batterHand === "RHB" ? "176" : "184"}
+              y2="232"
+              stroke="#fb7185"
+              strokeWidth="2"
+              strokeDasharray="4 3"
+            />
+            {slots.map((sl) => {
+              const isSel = sl.id === selectedSlotId;
+              const nodeColor = sl.id === "wk" ? "#c084fc" : sl.id === "bwl" ? "#fb7185" : sl.isInnerRing ? "#38bdf8" : "#fbbf24";
+              return (
+                <g
+                  key={sl.id}
+                  style={{ cursor: "pointer" }}
+                  onClick={() => setSelectedSlotId(sl.id)}
+                >
+                  {isSel && (
+                    <circle cx={sl.x} cy={sl.y} r="17" fill="none" stroke="#ffffff" strokeWidth="2" />
+                  )}
+                  <circle cx={sl.x} cy={sl.y} r="12" fill={nodeColor} stroke="#050a18" strokeWidth="2" />
+                  <text x={sl.x} y={sl.y + 3} textAnchor="middle" fill="#050a18" fontSize="8" fontWeight="900">
+                    {sl.playerName.slice(0, 3).toUpperCase()}
+                  </text>
+                  <text x={sl.x} y={sl.y + 21} textAnchor="middle" fill="#ffffff" fontSize="8" fontWeight="800">
+                    {sl.label}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+
+        {selectedSlot && (
+          <div style={{ padding: 10, borderRadius: 12, background: "rgba(15,29,66,0.8)", border: "1px solid rgba(251,191,36,0.45)", marginBottom: 10 }}>
+            <div style={{ fontSize: 11, fontWeight: 900, color: "#fde68a", marginBottom: 6 }}>
+              Assign Player for {selectedSlot.label} ({selectedSlot.isInnerRing ? "Inside 30-Yd Circle" : "Boundary Rider"})
+            </div>
+            <div className="il-grid-2" style={{ gap: 8 }}>
+              <select
+                className="il-select"
+                value={selectedSlot.playerName}
+                onChange={(e) => {
+                  const chosenName = e.target.value;
+                  setSlots((prev) =>
+                    prev.map((s) => (s.id === selectedSlot.id ? { ...s, playerName: chosenName } : s))
+                  );
+                }}
+              >
+                {activeFielders.map((nm) => (
+                  <option key={nm} value={nm}>
+                    {nm}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="il-btn"
+                style={{ fontSize: 11 }}
+                onClick={() =>
+                  setSlots((prev) =>
+                    prev.map((s) =>
+                      s.id === selectedSlot.id
+                        ? {
+                            ...s,
+                            isInnerRing: !s.isInnerRing,
+                            y: s.isInnerRing ? Math.max(36, s.y - 44) : Math.min(250, s.y + 44),
+                          }
+                        : s
+                    )
+                  )
+                }
+              >
+                Move {selectedSlot.isInnerRing ? "to Boundary" : "Inside Ring"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="il-grid-2" style={{ gap: 8 }}>
+          <button type="button" className="il-btn il-btn-gold" onClick={shareFieldSummary}>
+            {copiedPlan ? <Check size={14} /> : <Copy size={14} />}
+            {copiedPlan ? "Field Plan Copied!" : "Copy Field Plan"}
+          </button>
+          <a
+            href={
+              "https://wa.me/?text=" +
+              encodeURIComponent(
+                `🎯 ${clubName} FIELD PLAN (${presetName})\n` +
+                  slots.map((s) => `• ${s.label}: ${s.playerName}`).join("\n")
+              )
+            }
+            target="_blank"
+            rel="noreferrer"
+            className="il-btn il-btn-emerald"
+            style={{ textDecoration: "none" }}
+          >
+            <Share2 size={14} /> Share WhatsApp
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProAnalyticsHubModal({
+  players,
+  liveMatch,
+  matchHistory,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  liveMatch: LiveMatch | null;
+  matchHistory: CompletedMatch[];
+  clubName: string;
+  onClose: () => void;
+}) {
+  const [hubTab, setHubTab] = useState<"winprob" | "phases" | "pir" | "press">("winprob");
+  const [pressLang, setPressLang] = useState<"en" | "hinglish">("en");
+  const [copiedPress, setCopiedPress] = useState<boolean>(false);
+
+  const winProb = (() => {
+    if (!liveMatch) return { batPct: 50, bowlPct: 50, summary: "No live match active — showing career analytics." };
+    if (liveMatch.innings === 1) {
+      const crr = liveMatch.balls > 0 ? liveMatch.runs / (liveMatch.balls / 6) : 7.5;
+      const wktPenalty = liveMatch.wickets * 4;
+      const batPct = Math.max(20, Math.min(85, Math.round(45 + (crr - 7) * 4 - wktPenalty)));
+      return {
+        batPct,
+        bowlPct: 100 - batPct,
+        summary: `${liveMatch.battingTeam} projecting ~${Math.round(crr * liveMatch.totalOvers)} runs at ${crr.toFixed(2)} RPO.`,
+      };
+    }
+    const target = liveMatch.target || liveMatch.runs + 1;
+    const runsNeeded = Math.max(0, target - liveMatch.runs);
+    const ballsLeft = Math.max(0, liveMatch.totalOvers * 6 - liveMatch.balls);
+    if (runsNeeded === 0) {
+      return { batPct: 100, bowlPct: 0, summary: `${liveMatch.battingTeam} has achieved the target!` };
+    }
+    if (ballsLeft === 0) {
+      return { batPct: 0, bowlPct: 100, summary: `${liveMatch.bowlingTeam} defended the total!` };
+    }
+    const rrr = (runsNeeded / ballsLeft) * 6;
+    const wktsInHand = Math.max(1, liveMatch.battingPlayers.length - 1 - liveMatch.wickets);
+    const rawBat = 62 - (rrr - 7.5) * 5.2 + wktsInHand * 2.5;
+    const batPct = Math.max(4, Math.min(96, Math.round(rawBat)));
+    return {
+      batPct,
+      bowlPct: 100 - batPct,
+      summary: `Need ${runsNeeded} off ${ballsLeft} balls (RRR ${rrr.toFixed(2)}) with ${wktsInHand} wickets in hand.`,
+    };
+  })();
+
+  const phaseStats = (() => {
+    const events = liveMatch?.history || [];
+    const totalOv = liveMatch?.totalOvers || 10;
+    const ppEnd = Math.max(1, Math.floor(totalOv * 0.3));
+    const deathStart = Math.max(ppEnd + 1, Math.floor(totalOv * 0.7));
+
+    const buckets = [
+      { label: `Powerplay (Ov 1-${ppEnd})`, runs: 0, wkts: 0, balls: 0, boundaries: 0 },
+      { label: `Middle Overs (Ov ${ppEnd + 1}-${deathStart})`, runs: 0, wkts: 0, balls: 0, boundaries: 0 },
+      { label: `Death Overs (Ov ${deathStart + 1}-${totalOv})`, runs: 0, wkts: 0, balls: 0, boundaries: 0 },
+    ];
+
+    events.forEach((ev) => {
+      const ovNum = ev.over + 1;
+      const idx = ovNum <= ppEnd ? 0 : ovNum <= deathStart ? 1 : 2;
+      buckets[idx].runs += ev.runs;
+      if (!ev.isWide && !ev.isNoBall) buckets[idx].balls += 1;
+      if (ev.isWicket) buckets[idx].wkts += 1;
+      if (ev.runs >= 4) buckets[idx].boundaries += 1;
+    });
+    return buckets;
+  })();
+
+  const pirRanking = [...players]
+    .map((p) => {
+      const sr = p.ballsFaced > 0 ? (p.runs / p.ballsFaced) * 100 : 0;
+      const econ = p.oversBowled > 0 ? p.runsConceded / p.oversBowled : 7.5;
+      const batImpact = p.runs * 1.15 + p.sixes * 4 + p.fours * 2 + (sr > 130 ? 15 : 0);
+      const bowlImpact = p.wickets * 24 + (p.oversBowled >= 1 && econ < 6.5 ? 18 : 0);
+      const pir = Math.round(batImpact + bowlImpact + p.mvpPoints * 0.35);
+      return { player: p, pir, sr: sr.toFixed(1), econ: p.oversBowled > 0 ? econ.toFixed(2) : "—" };
+    })
+    .sort((a, b) => b.pir - a.pir);
+
+  const pressArticle = (() => {
+    const topBatter = [...players].sort((a, b) => b.runs - a.runs)[0];
+    const topBowler = [...players].sort((a, b) => b.wickets - a.wickets)[0];
+    const mvpLeader = [...players].sort((a, b) => b.mvpPoints - a.mvpPoints)[0];
+    if (liveMatch) {
+      if (pressLang === "hinglish") {
+        return `🔥 ${clubName} LIVE MATCH REPORT 🔥\n${liveMatch.battingTeam} ne abhi tak ${liveMatch.runs}/${liveMatch.wickets} (${formatOvers(liveMatch.balls)} ov) bana liye hain! Striker ${liveMatch.striker} (${liveMatch.batters[liveMatch.striker]?.runs ?? 0}*) crease par dat kar khel rahe hain, jabki ${liveMatch.bowler} ne ${liveMatch.bowlers[liveMatch.bowler]?.wickets ?? 0} wickets liye hain. Win Probability: ${liveMatch.battingTeam} ${winProb.batPct}% vs ${liveMatch.bowlingTeam} ${winProb.bowlPct}%!`;
+      }
+      return `📰 ${clubName} MATCH BROADCAST BULLETIN\n${liveMatch.battingTeam} stand at ${liveMatch.runs}/${liveMatch.wickets} after ${formatOvers(liveMatch.balls)} overs against ${liveMatch.bowlingTeam}. ${liveMatch.striker} leads the charge at the crease (${liveMatch.batters[liveMatch.striker]?.runs ?? 0}*). Current Win Predictor: ${liveMatch.battingTeam} ${winProb.batPct}% | ${liveMatch.bowlingTeam} ${winProb.bowlPct}%.`;
+    }
+    if (pressLang === "hinglish") {
+      return `🏆 ${clubName} SEASON BULLETIN 🏆\nAb tak ${matchHistory.length} matches khele ja chuke hain! MVP Chart par ${mvpLeader?.name || "Top Star"} (${mvpLeader?.mvpPoints || 0} pts) sabse aage hain. Orange Cap ${topBatter?.name || "Batter"} (${topBatter?.runs || 0} runs) aur Purple Cap ${topBowler?.name || "Bowler"} (${topBowler?.wickets || 0} wkts) ke paas hai!`;
+    }
+    return `🏆 ${clubName} SEASON ANALYTICS REPORT\nAcross ${matchHistory.length} completed club matches, ${mvpLeader?.name || "our MVP leader"} tops the Player Impact & MVP standings with ${mvpLeader?.mvpPoints || 0} points. Leading run-scorer: ${topBatter?.name || "—"} (${topBatter?.runs || 0} runs). Leading wicket-taker: ${topBowler?.name || "—"} (${topBowler?.wickets || 0} wickets).`;
+  })();
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#38bdf8", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • PRO TELEMETRY &amp; INSIGHTS
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>📊 Pro Analytics &amp; Win Predictor</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-4" style={{ gap: 5, marginBottom: 12 }}>
+          {[
+            { id: "winprob", l: "Win Prob" },
+            { id: "phases", l: "Phases" },
+            { id: "pir", l: "Impact PIR" },
+            { id: "press", l: "AI Report" },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              className={"il-btn " + (hubTab === t.id ? "il-btn-gold" : "")}
+              style={{ padding: "6px 4px", fontSize: 11 }}
+              onClick={() => setHubTab(t.id as "winprob" | "phases" | "pir" | "press")}
+            >
+              {t.l}
+            </button>
+          ))}
+        </div>
+
+        {hubTab === "winprob" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div style={{ padding: 14, borderRadius: 14, background: "rgba(2,6,23,0.85)", border: "1px solid rgba(56,189,248,0.45)" }}>
+              <div style={{ fontSize: 11, fontWeight: 900, color: "#fbbf24", marginBottom: 8 }}>
+                ⚡ LIVE WIN PROBABILITY METER
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, fontWeight: 900, marginBottom: 6 }}>
+                <span style={{ color: "#38bdf8" }}>
+                  {liveMatch ? liveMatch.battingTeam : "Batting XI"}: {winProb.batPct}%
+                </span>
+                <span style={{ color: "#fbbf24" }}>
+                  {liveMatch ? liveMatch.bowlingTeam : "Bowling XI"}: {winProb.bowlPct}%
+                </span>
+              </div>
+              <div style={{ height: 14, borderRadius: 99, background: "#fbbf24", overflow: "hidden", display: "flex" }}>
+                <div style={{ width: winProb.batPct + "%", background: "linear-gradient(90deg, #0284c7, #38bdf8)", transition: "width 0.4s ease" }} />
+              </div>
+              <div style={{ fontSize: 12, color: "#cbd5e1", marginTop: 8 }}>{winProb.summary}</div>
+            </div>
+
+            {liveMatch && liveMatch.innings === 2 && liveMatch.target !== null && (
+              <div className="il-grid-2" style={{ gap: 8 }}>
+                <div style={{ padding: 10, borderRadius: 12, background: "rgba(15,29,66,0.75)", textAlign: "center" }}>
+                  <div style={{ fontSize: 10, color: "var(--muted)", fontWeight: 800 }}>DLS PAR SCORE NOW</div>
+                  <div style={{ fontSize: 22, fontWeight: 900, color: "#34d399", marginTop: 2 }}>
+                    {estimateDlsPar(
+                      liveMatch.target,
+                      liveMatch.balls,
+                      liveMatch.totalOvers,
+                      liveMatch.wickets,
+                      Math.max(1, liveMatch.battingPlayers.length - 1)
+                    )}
+                  </div>
+                </div>
+                <div style={{ padding: 10, borderRadius: 12, background: "rgba(15,29,66,0.75)", textAlign: "center" }}>
+                  <div style={{ fontSize: 10, color: "var(--muted)", fontWeight: 800 }}>PRESSURE INDEX</div>
+                  <div style={{ fontSize: 13, fontWeight: 900, color: "#fde68a", marginTop: 6 }}>
+                    {
+                      computeChasePressure(
+                        liveMatch.balls > 0 ? liveMatch.runs / (liveMatch.balls / 6) : 0,
+                        liveMatch.totalOvers * 6 - liveMatch.balls > 0
+                          ? ((liveMatch.target - liveMatch.runs) / (liveMatch.totalOvers * 6 - liveMatch.balls)) * 6
+                          : 0,
+                        liveMatch.wickets,
+                        Math.max(1, liveMatch.battingPlayers.length - 1)
+                      ).label
+                    }
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {hubTab === "phases" && (
+          <div style={{ display: "grid", gap: 8 }}>
+            <div style={{ fontSize: 12, color: "#cbd5e1" }}>
+              Phase-by-phase scoring velocity &amp; wicket breakdown:
+            </div>
+            {phaseStats.map((ph) => {
+              const rpo = ph.balls > 0 ? ((ph.runs / ph.balls) * 6).toFixed(2) : "0.00";
+              return (
+                <div key={ph.label} style={{ padding: 11, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid var(--border)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 900, fontSize: 13, color: "#fde68a" }}>
+                    <span>{ph.label}</span>
+                    <span>
+                      {ph.runs}/{ph.wkts} ({rpo} RPO)
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "#7dd3fc", marginTop: 4 }}>
+                    Balls: {ph.balls} • Boundaries (4s/6s): {ph.boundaries}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {hubTab === "pir" && (
+          <div style={{ display: "grid", gap: 6, maxHeight: 310, overflowY: "auto" }}>
+            {pirRanking.map((item, idx) => (
+              <div
+                key={item.player.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  background: idx === 0 ? "rgba(251,191,36,0.18)" : "rgba(2,6,23,0.78)",
+                  border: "1px solid " + (idx === 0 ? "rgba(251,191,36,0.6)" : "var(--border)"),
+                  fontSize: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <strong style={{ color: "#fbbf24" }}>#{idx + 1}</strong>
+                  <PlayerAvatar playerId={item.player.id} name={item.player.name} size={28} rounded />
+                  <div>
+                    <strong>{item.player.name}</strong>
+                    <div style={{ fontSize: 10, color: "var(--muted)" }}>
+                      SR {item.sr} • Econ {item.econ} • {item.player.role}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontWeight: 900, color: "#34d399" }}>{item.pir} PIR</div>
+                  <div style={{ fontSize: 10, color: "#fde68a" }}>{item.player.mvpPoints} MVP</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {hubTab === "press" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className={"il-btn " + (pressLang === "en" ? "il-btn-primary" : "")}
+                style={{ flex: 1, fontSize: 11 }}
+                onClick={() => setPressLang("en")}
+              >
+                English Broadcast
+              </button>
+              <button
+                type="button"
+                className={"il-btn " + (pressLang === "hinglish" ? "il-btn-gold" : "")}
+                style={{ flex: 1, fontSize: 11 }}
+                onClick={() => setPressLang("hinglish")}
+              >
+                Roman Hinglish Hype
+              </button>
+            </div>
+            <div style={{ padding: 12, borderRadius: 12, background: "rgba(2,6,23,0.85)", border: "1px solid rgba(251,191,36,0.4)", fontSize: 12, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+              {pressArticle}
+            </div>
+            <div className="il-grid-2" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="il-btn il-btn-gold"
+                onClick={() => {
+                  if (typeof navigator !== "undefined" && navigator.clipboard) {
+                    navigator.clipboard.writeText(pressArticle).catch(() => {});
+                  }
+                  setCopiedPress(true);
+                  window.setTimeout(() => setCopiedPress(false), 1800);
+                }}
+              >
+                {copiedPress ? <Check size={14} /> : <Copy size={14} />}
+                {copiedPress ? "Copied Report!" : "Copy Press Report"}
+              </button>
+              <a
+                href={"https://wa.me/?text=" + encodeURIComponent(pressArticle)}
+                target="_blank"
+                rel="noreferrer"
+                className="il-btn il-btn-emerald"
+                style={{ textDecoration: "none" }}
+              >
+                <Share2 size={14} /> Share to WhatsApp
+              </a>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function HandsFreeCommandStudioModal({
+  handsFreeMode,
+  handsFreeStatus,
+  autoAnnounceBalls,
+  transcriptHistory,
+  isAdmin,
+  hasLiveMatch,
+  onToggleHandsFree,
+  onToggleAutoAnnounce,
+  onExecuteVoiceCommand,
+  onClose,
+}: {
+  handsFreeMode: boolean;
+  handsFreeStatus: string;
+  autoAnnounceBalls: boolean;
+  transcriptHistory: { id: string; text: string; time: string }[];
+  isAdmin: boolean;
+  hasLiveMatch: boolean;
+  onToggleHandsFree: () => void;
+  onToggleAutoAnnounce: () => void;
+  onExecuteVoiceCommand: (phrase: string) => void;
+  onClose: () => void;
+}) {
+  const quickMacros = [
+    { label: "📊 Open Scorecard", cmd: "open scorecard" },
+    { label: "🔊 Read Scorecard", cmd: "read scorecard" },
+    { label: "💬 Chat: Hi all.", cmd: "open chat box and type hi all" },
+    { label: "💰 How much Granth sold?", cmd: "how much granth sold" },
+    { label: "🏷️ How much sold to me?", cmd: "how much has been sold to me" },
+    { label: "🎯 Field Planner", cmd: "open field planner" },
+    { label: "📈 Win Probability", cmd: "win probability" },
+    { label: "🏆 Tournament Hub", cmd: "open tournament" },
+    { label: "🧬 Career Dossier", cmd: "open dossier" },
+    { label: "📋 RSVP & Lineup", cmd: "open rsvp" },
+    { label: "🪙 Auction Strategy", cmd: "open auction strategy" },
+    { label: "💳 Finance Ledger", cmd: "open finance hub" },
+  ];
+
+  const liveScoringMacros = [
+    { label: "• Dot (0)", cmd: "dot ball" },
+    { label: "1 Run", cmd: "single" },
+    { label: "2 Runs", cmd: "two" },
+    { label: "4 FOUR", cmd: "four" },
+    { label: "6 SIX", cmd: "six" },
+    { label: "WD Wide", cmd: "wide" },
+    { label: "NB No Ball", cmd: "no ball" },
+    { label: "☝️ WICKET", cmd: "wicket" },
+    { label: "↩ Undo", cmd: "undo ball" },
+  ];
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#c084fc", fontWeight: 900, letterSpacing: "0.1em" }}>
+              VOICE &amp; 1-TAP MACRO COMMAND CENTER
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🎙️ Hands-Free Studio</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div
+          style={{
+            padding: 12,
+            borderRadius: 14,
+            background: handsFreeMode
+              ? "linear-gradient(135deg, rgba(16,185,129,0.24), rgba(15,23,42,0.95))"
+              : "rgba(2,6,23,0.85)",
+            border: "1px solid " + (handsFreeMode ? "#34d399" : "var(--border)"),
+            marginBottom: 12,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+            <div>
+              <div style={{ fontWeight: 900, fontSize: 14, color: handsFreeMode ? "#6ee7b7" : "#fde68a" }}>
+                {handsFreeMode ? "🟢 Mic Listening Continuously" : "⚪ Hands-Free Standby"}
+              </div>
+              <div style={{ fontSize: 11, color: "#cbd5e1", marginTop: 2 }}>{handsFreeStatus}</div>
+            </div>
+            <button
+              type="button"
+              className={"il-btn " + (handsFreeMode ? "il-btn-danger" : "il-btn-gold")}
+              onClick={onToggleHandsFree}
+            >
+              {handsFreeMode ? <MicOff size={15} /> : <Mic size={15} />}
+              {handsFreeMode ? "Stop Mic" : "Start Mic"}
+            </button>
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 8, borderTop: "1px solid rgba(148,163,184,0.2)", fontSize: 11 }}>
+            <span style={{ color: "#fde68a", fontWeight: 800 }}>
+              🔊 Auto-Speak Every Scored Ball Out Loud
+            </span>
+            <button
+              type="button"
+              className={"il-btn " + (autoAnnounceBalls ? "il-btn-emerald" : "")}
+              style={{ padding: "4px 10px", fontSize: 10 }}
+              onClick={onToggleAutoAnnounce}
+            >
+              {autoAnnounceBalls ? "ON" : "OFF"}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ fontSize: 10, fontWeight: 900, color: "#7dd3fc", marginBottom: 6 }}>
+            ⚡ INSTANT HANDS-FREE COMMANDS (SAY OR TAP)
+          </div>
+          <div className="il-grid-2" style={{ gap: 6 }}>
+            {quickMacros.map((m) => (
+              <button
+                key={m.cmd}
+                type="button"
+                className="il-btn"
+                style={{ justifyContent: "flex-start", padding: "7px 9px", fontSize: 11 }}
+                onClick={() => {
+                  onExecuteVoiceCommand(m.cmd);
+                  onClose();
+                }}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {isAdmin && hasLiveMatch && (
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontSize: 10, fontWeight: 900, color: "#fbbf24", marginBottom: 6 }}>
+              🏏 LIVE SCORECARD VOICE COMMANDS (ADMIN)
+            </div>
+            <div className="il-grid-3" style={{ gap: 6 }}>
+              {liveScoringMacros.map((m) => (
+                <button
+                  key={m.cmd}
+                  type="button"
+                  className="il-btn il-btn-primary"
+                  style={{ padding: "7px 6px", fontSize: 11 }}
+                  onClick={() => {
+                    onExecuteVoiceCommand(m.cmd);
+                    onClose();
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div>
+          <div style={{ fontSize: 10, fontWeight: 900, color: "var(--muted)", marginBottom: 5 }}>
+            RECENT VOICE LOG ({transcriptHistory.length})
+          </div>
+          {transcriptHistory.length === 0 ? (
+            <div style={{ fontSize: 11, color: "var(--muted)", padding: 8, borderRadius: 9, background: "rgba(2,6,23,0.65)" }}>
+              No voice commands spoken yet in this session.
+            </div>
+          ) : (
+            <div style={{ display: "grid", gap: 4, maxHeight: 110, overflowY: "auto" }}>
+              {transcriptHistory.map((item) => (
+                <div key={item.id} style={{ display: "flex", justifyContent: "space-between", padding: "5px 8px", borderRadius: 8, background: "rgba(2,6,23,0.75)", fontSize: 11 }}>
+                  <span style={{ color: "#f8fafc" }}>“{item.text}”</span>
+                  <span style={{ color: "var(--muted)", fontSize: 10 }}>{item.time}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FastMatchExpressModal({
+  players,
+  poll,
+  clubName,
+  onQuickCreateAndLaunch,
+  onStartAdminTestMatch,
+  isAdmin,
+  onClose,
+}: {
+  players: Player[];
+  poll: PollVote[];
+  clubName: string;
+  onQuickCreateAndLaunch: (opts: {
+    title: string;
+    overs: number;
+    teamAName: string;
+    teamBName: string;
+    selectedIds: string[];
+    randomize: boolean;
+  }) => void;
+  onStartAdminTestMatch: (keepTeams: boolean, overs: number) => void;
+  isAdmin: boolean;
+  onClose: () => void;
+}) {
+  const inIds = poll.filter((v) => v.choice === "IN").map((v) => v.playerId);
+  const [matchTitle, setMatchTitle] = useState<string>("Indore Turf Express");
+  const [overs, setOvers] = useState<number>(8);
+  const [teamAName, setTeamAName] = useState<string>("Legends XI");
+  const [teamBName, setTeamBName] = useState<string>("Strikers XI");
+  const [randomize, setRandomize] = useState<boolean>(false);
+  const [pickedIds, setPickedIds] = useState<string[]>(() =>
+    inIds.length >= 4 ? inIds : players.slice(0, Math.min(8, players.length)).map((p) => p.id)
+  );
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#fbbf24", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • 1-TAP EXPRESS SETUP
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>⚡ Fast Match Express Builder</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div style={{ display: "grid", gap: 10, marginBottom: 12 }}>
+          <div className="il-grid-2" style={{ gap: 8 }}>
+            <div>
+              <label style={{ fontSize: 10, color: "var(--muted)", fontWeight: 800 }}>MATCH TITLE</label>
+              <input className="il-input" value={matchTitle} onChange={(e) => setMatchTitle(e.target.value)} />
+            </div>
+            <div>
+              <label style={{ fontSize: 10, color: "var(--muted)", fontWeight: 800 }}>OVERS</label>
+              <select className="il-select" value={overs} onChange={(e) => setOvers(Number(e.target.value))}>
+                {[2, 4, 5, 6, 8, 10, 12, 15, 20].map((o) => (
+                  <option key={o} value={o}>{o} Overs</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="il-grid-2" style={{ gap: 8 }}>
+            <input className="il-input" value={teamAName} onChange={(e) => setTeamAName(e.target.value)} placeholder="Team A Name" />
+            <input className="il-input" value={teamBName} onChange={(e) => setTeamBName(e.target.value)} placeholder="Team B Name" />
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <span style={{ fontSize: 11, fontWeight: 800, color: "#7dd3fc" }}>
+              Players Selected: {pickedIds.length}
+            </span>
+            <div style={{ display: "flex", gap: 5 }}>
+              {inIds.length >= 2 && (
+                <button type="button" className="il-btn il-btn-emerald" style={{ padding: "4px 8px", fontSize: 10 }} onClick={() => setPickedIds(inIds)}>
+                  Use Poll IN ({inIds.length})
+                </button>
+              )}
+              <button type="button" className="il-btn" style={{ padding: "4px 8px", fontSize: 10 }} onClick={() => setPickedIds(players.map((p) => p.id))}>
+                All ({players.length})
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 5, maxHeight: 160, overflowY: "auto" }}>
+            {players.map((pl) => {
+              const active = pickedIds.includes(pl.id);
+              return (
+                <button
+                  key={pl.id}
+                  type="button"
+                  className={"il-btn " + (active ? "il-btn-primary" : "")}
+                  style={{ padding: "5px 9px", fontSize: 11 }}
+                  onClick={() =>
+                    setPickedIds((prev) =>
+                      prev.includes(pl.id) ? prev.filter((id) => id !== pl.id) : [...prev, pl.id]
+                    )
+                  }
+                >
+                  #{pl.jerseyNo} {pl.name.split(" ")[0]}
+                </button>
+              );
+            })}
+          </div>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "#cbd5e1", cursor: "pointer" }}>
+            <input type="checkbox" checked={randomize} onChange={(e) => setRandomize(e.target.checked)} />
+            Randomize Team Split (instead of MVP-balanced split)
+          </label>
+        </div>
+
+        <div style={{ display: "grid", gap: 8 }}>
+          <button
+            type="button"
+            disabled={pickedIds.length < 4}
+            className="il-btn il-btn-gold"
+            style={{ width: "100%", padding: 12, fontSize: 14 }}
+            onClick={() => {
+              onQuickCreateAndLaunch({
+                title: matchTitle.trim() || "Squad Match",
+                overs,
+                teamAName: teamAName.trim() || "Legends XI",
+                teamBName: teamBName.trim() || "Strikers XI",
+                selectedIds: pickedIds,
+                randomize,
+              });
+              onClose();
+            }}
+          >
+            <Play size={15} /> Auto-Split Teams &amp; Create Match
+          </button>
+
+          {isAdmin && (
+            <button
+              type="button"
+              className="il-btn il-btn-purple"
+              style={{ width: "100%", padding: 10, fontSize: 12 }}
+              onClick={() => {
+                onStartAdminTestMatch(true, overs);
+                onClose();
+              }}
+            >
+              🧪 Admin Test Match Only (Teams &amp; Stats Unchanged)
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FitnessDrillAndPracticeHubModal({
+  players,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  clubName: string;
+  onClose: () => void;
+}) {
+  const [hubTab, setHubTab] = useState<"drills" | "kit" | "milestones">("drills");
+  const [drillSeconds, setDrillSeconds] = useState<number>(60);
+  const [drillRunning, setDrillRunning] = useState<boolean>(false);
+  const [activeDrillName, setActiveDrillName] = useState<string>("Powerplay Lofted Hitting");
+  const [completedDrills, setCompletedDrills] = useState<string[]>([]);
+  const [kitChecks, setKitChecks] = useState<Record<string, boolean>>({
+    bat_grip: true,
+    fevicol_thread: true,
+    wind_balls: true,
+    stumps_bails: true,
+    boundary_cones: false,
+    first_aid: true,
+  });
+
+  useEffect(() => {
+    if (!drillRunning || drillSeconds <= 0) return;
+    const t = window.setTimeout(() => {
+      if (drillSeconds === 1) {
+        setDrillRunning(false);
+        playStadiumSfx("airhorn");
+      }
+      setDrillSeconds((s) => Math.max(0, s - 1));
+    }, 1000);
+    return () => window.clearTimeout(t);
+  }, [drillRunning, drillSeconds]);
+
+  const drillsList = [
+    { id: "d1", title: "Powerplay Lofted Hitting", duration: 90, focus: "Clear mid-off & mid-on cleanly" },
+    { id: "d2", title: "Death-Over Yorker Target", duration: 120, focus: "Hit base of off-stump 6 balls in a row" },
+    { id: "d3", title: "Direct-Hit Run-Out Drill", duration: 60, focus: "1-bounce throw from cover & mid-wicket" },
+    { id: "d4", title: "High Catching & Reflexes", duration: 60, focus: "Sky-high wind-ball catches under lights" },
+    { id: "d5", title: "Quick Singles & 2s Sprint", duration: 45, focus: "Explosive turn at the crease" },
+  ];
+
+  const kitItems = [
+    { key: "bat_grip", label: "Bats & Grips Checked" },
+    { key: "fevicol_thread", label: "Fevicol SH & Synthetic Thread Repair Kit" },
+    { key: "wind_balls", label: "Match Wind-Balls (Min 3)" },
+    { key: "stumps_bails", label: "Heavy Base Stumps & Bails" },
+    { key: "boundary_cones", label: "Boundary Cones / Markers" },
+    { key: "first_aid", label: "Water Bottles & First-Aid Spray" },
+  ];
+
+  const milestonesList = players.map((pl) => {
+    const nextRunTarget = pl.runs < 50 ? 50 : pl.runs < 100 ? 100 : pl.runs < 250 ? 250 : 500;
+    const nextWktTarget = pl.wickets < 5 ? 5 : pl.wickets < 10 ? 10 : 25;
+    const runsAway = Math.max(0, nextRunTarget - pl.runs);
+    const wktsAway = Math.max(0, nextWktTarget - pl.wickets);
+    return {
+      player: pl,
+      nextRunTarget,
+      runsAway,
+      nextWktTarget,
+      wktsAway,
+      runPct: Math.min(100, Math.round((pl.runs / nextRunTarget) * 100)),
+    };
+  });
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#34d399", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • NETS, KIT &amp; MILESTONES
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🏏 Practice, Kit &amp; Milestones Hub</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-3" style={{ gap: 6, marginBottom: 12 }}>
+          <button
+            type="button"
+            className={"il-btn " + (hubTab === "drills" ? "il-btn-gold" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setHubTab("drills")}
+          >
+            ⏱️ Practice Drills
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (hubTab === "kit" ? "il-btn-emerald" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setHubTab("kit")}
+          >
+            🎒 Kit Checklist
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (hubTab === "milestones" ? "il-btn-primary" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setHubTab("milestones")}
+          >
+            🎯 Next Milestones
+          </button>
+        </div>
+
+        {hubTab === "drills" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div style={{ padding: 12, borderRadius: 14, background: "rgba(2,6,23,0.85)", border: "1px solid rgba(251,191,36,0.45)", textAlign: "center" }}>
+              <div style={{ fontSize: 11, fontWeight: 900, color: "#fde68a" }}>{activeDrillName}</div>
+              <div style={{ fontSize: 34, fontWeight: 900, color: "#38bdf8", margin: "4px 0" }}>
+                {String(Math.floor(drillSeconds / 60)).padStart(2, "0")}:
+                {String(drillSeconds % 60).padStart(2, "0")}
+              </div>
+              <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+                <button
+                  type="button"
+                  className="il-btn il-btn-emerald"
+                  style={{ padding: "6px 12px", fontSize: 11 }}
+                  onClick={() => setDrillRunning((v) => !v)}
+                >
+                  {drillRunning ? "Pause" : "Start Timer"}
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "6px 10px", fontSize: 11 }}
+                  onClick={() => {
+                    setDrillRunning(false);
+                    setDrillSeconds(60);
+                  }}
+                >
+                  Reset 60s
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gap: 6, maxHeight: 230, overflowY: "auto" }}>
+              {drillsList.map((d) => {
+                const done = completedDrills.includes(d.id);
+                return (
+                  <div
+                    key={d.id}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: 10,
+                      background: done ? "rgba(16,185,129,0.18)" : "rgba(2,6,23,0.78)",
+                      border: "1px solid " + (done ? "#34d399" : "var(--border)"),
+                      fontSize: 12,
+                    }}
+                  >
+                    <div>
+                      <strong>{d.title}</strong> ({d.duration}s)
+                      <div style={{ fontSize: 10, color: "var(--muted)" }}>{d.focus}</div>
+                    </div>
+                    <div style={{ display: "flex", gap: 5 }}>
+                      <button
+                        type="button"
+                        className="il-btn il-btn-primary"
+                        style={{ padding: "4px 8px", fontSize: 10 }}
+                        onClick={() => {
+                          setActiveDrillName(d.title);
+                          setDrillSeconds(d.duration);
+                          setDrillRunning(true);
+                        }}
+                      >
+                        Load
+                      </button>
+                      <button
+                        type="button"
+                        className={"il-btn " + (done ? "il-btn-emerald" : "")}
+                        style={{ padding: "4px 8px", fontSize: 10 }}
+                        onClick={() =>
+                          setCompletedDrills((prev) =>
+                            prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
+                          )
+                        }
+                      >
+                        {done ? "✓" : "Done"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {hubTab === "kit" && (
+          <div style={{ display: "grid", gap: 6 }}>
+            <div style={{ fontSize: 12, color: "#cbd5e1", marginBottom: 4 }}>
+              Pre-match ground &amp; equipment verification ({Object.values(kitChecks).filter(Boolean).length}/{kitItems.length} Ready):
+            </div>
+            {kitItems.map((item) => {
+              const checked = Boolean(kitChecks[item.key]);
+              return (
+                <label
+                  key={item.key}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "9px 11px",
+                    borderRadius: 10,
+                    background: checked ? "rgba(16,185,129,0.16)" : "rgba(2,6,23,0.78)",
+                    border: "1px solid " + (checked ? "#34d399" : "var(--border)"),
+                    fontSize: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() =>
+                      setKitChecks((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                    }
+                  />
+                  <span style={{ fontWeight: checked ? 800 : 600 }}>{item.label}</span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+
+        {hubTab === "milestones" && (
+          <div style={{ display: "grid", gap: 7, maxHeight: 320, overflowY: "auto" }}>
+            {milestonesList.map((m) => (
+              <div key={m.player.id} style={{ padding: "8px 10px", borderRadius: 10, background: "rgba(2,6,23,0.8)", border: "1px solid var(--border)", fontSize: 12 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800 }}>
+                  <span>#{m.player.jerseyNo} {m.player.name}</span>
+                  <span style={{ color: "#fbbf24" }}>{m.runsAway} runs to {m.nextRunTarget}</span>
+                </div>
+                <div style={{ height: 5, borderRadius: 99, background: "#1e293b", margin: "5px 0", overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: m.runPct + "%", background: "linear-gradient(90deg, #38bdf8, #34d399)" }} />
+                </div>
+                <div style={{ fontSize: 10, color: "#7dd3fc" }}>
+                  Bowling: {m.wktsAway} wicket(s) away from {m.nextWktTarget} career wickets
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SeasonTournamentBracketModal({
+  clubName,
+  players,
+  matchHistory,
+  onOpenPoster,
+  onClose,
+}: {
+  clubName: string;
+  players: Player[];
+  matchHistory: CompletedMatch[];
+  onOpenPoster: (cfg: PosterConfig) => void;
+  onClose: () => void;
+}) {
+  const [tourneyTab, setTourneyTab] = useState<"bracket" | "records" | "synergy">("bracket");
+  const [team1, setTeam1] = useState<string>("Legends XI");
+  const [team2, setTeam2] = useState<string>("Strikers XI");
+  const [team3, setTeam3] = useState<string>("Indore Royals");
+  const [team4, setTeam4] = useState<string>("Malwa Titans");
+  const [sf1Winner, setSf1Winner] = useState<string>("");
+  const [sf2Winner, setSf2Winner] = useState<string>("");
+  const [championTeam, setChampionTeam] = useState<string>("");
+
+  const topBatter = [...players].sort((a, b) => b.runs - a.runs)[0];
+  const topBowler = [...players].sort((a, b) => b.wickets - a.wickets)[0];
+  const topSixer = [...players].sort((a, b) => b.sixes - a.sixes)[0];
+  const topMvp = [...players].sort((a, b) => b.mvpPoints - a.mvpPoints)[0];
+  const highestSingle = [...players].sort((a, b) => (b.highestScore || 0) - (a.highestScore || 0))[0];
+  const bestBowl = [...players].sort((a, b) => (b.bestBowlWkts || 0) - (a.bestBowlWkts || 0))[0];
+
+  const battersPool = players.filter((p) => p.role === "Batsman" || p.role === "All-Rounder" || p.role === "Wicket-Keeper");
+  const bowlersPool = players.filter((p) => p.role === "Bowler" || p.role === "All-Rounder");
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#fbbf24", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • CHAMPIONSHIP &amp; HALL OF FAME
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🏆 Tournament Bracket &amp; Club Records</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-3" style={{ gap: 6, marginBottom: 12 }}>
+          <button
+            type="button"
+            className={"il-btn " + (tourneyTab === "bracket" ? "il-btn-gold" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setTourneyTab("bracket")}
+          >
+            🏆 Knockout Cup
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (tourneyTab === "records" ? "il-btn-primary" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setTourneyTab("records")}
+          >
+            📜 Hall of Fame
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (tourneyTab === "synergy" ? "il-btn-emerald" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setTourneyTab("synergy")}
+          >
+            ⚡ Best Pairs
+          </button>
+        </div>
+
+        {tourneyTab === "bracket" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div className="il-grid-2" style={{ gap: 6 }}>
+              <input className="il-input" style={{ fontSize: 12, padding: "6px 8px" }} value={team1} onChange={(e) => setTeam1(e.target.value)} placeholder="Seed #1" />
+              <input className="il-input" style={{ fontSize: 12, padding: "6px 8px" }} value={team2} onChange={(e) => setTeam2(e.target.value)} placeholder="Seed #2" />
+              <input className="il-input" style={{ fontSize: 12, padding: "6px 8px" }} value={team3} onChange={(e) => setTeam3(e.target.value)} placeholder="Seed #3" />
+              <input className="il-input" style={{ fontSize: 12, padding: "6px 8px" }} value={team4} onChange={(e) => setTeam4(e.target.value)} placeholder="Seed #4" />
+            </div>
+
+            <div style={{ padding: 10, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(56,189,248,0.4)" }}>
+              <div style={{ fontSize: 10, fontWeight: 900, color: "#7dd3fc", marginBottom: 6 }}>SEMI-FINAL 1</div>
+              <div className="il-grid-2" style={{ gap: 6 }}>
+                <button type="button" className={"il-btn " + (sf1Winner === team1 ? "il-btn-gold" : "")} style={{ fontSize: 11 }} onClick={() => setSf1Winner(team1)}>
+                  {team1}
+                </button>
+                <button type="button" className={"il-btn " + (sf1Winner === team4 ? "il-btn-gold" : "")} style={{ fontSize: 11 }} onClick={() => setSf1Winner(team4)}>
+                  {team4}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ padding: 10, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(56,189,248,0.4)" }}>
+              <div style={{ fontSize: 10, fontWeight: 900, color: "#7dd3fc", marginBottom: 6 }}>SEMI-FINAL 2</div>
+              <div className="il-grid-2" style={{ gap: 6 }}>
+                <button type="button" className={"il-btn " + (sf2Winner === team2 ? "il-btn-gold" : "")} style={{ fontSize: 11 }} onClick={() => setSf2Winner(team2)}>
+                  {team2}
+                </button>
+                <button type="button" className={"il-btn " + (sf2Winner === team3 ? "il-btn-gold" : "")} style={{ fontSize: 11 }} onClick={() => setSf2Winner(team3)}>
+                  {team3}
+                </button>
+              </div>
+            </div>
+
+            {sf1Winner && sf2Winner && (
+              <div style={{ padding: 12, borderRadius: 14, background: "linear-gradient(135deg, rgba(217,119,6,0.28), rgba(15,23,42,0.94))", border: "1px solid #fbbf24" }}>
+                <div style={{ fontSize: 11, fontWeight: 900, color: "#fbbf24", marginBottom: 8, textAlign: "center" }}>
+                  🏆 GRAND FINAL: {sf1Winner.toUpperCase()} vs {sf2Winner.toUpperCase()}
+                </div>
+                <div className="il-grid-2" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className={"il-btn " + (championTeam === sf1Winner ? "il-btn-emerald" : "il-btn-gold")}
+                    onClick={() => {
+                      setChampionTeam(sf1Winner);
+                      playStadiumSfx("sold");
+                    }}
+                  >
+                    Crown {sf1Winner}
+                  </button>
+                  <button
+                    type="button"
+                    className={"il-btn " + (championTeam === sf2Winner ? "il-btn-emerald" : "il-btn-gold")}
+                    onClick={() => {
+                      setChampionTeam(sf2Winner);
+                      playStadiumSfx("sold");
+                    }}
+                  >
+                    Crown {sf2Winner}
+                  </button>
+                </div>
+
+                {championTeam && (
+                  <button
+                    type="button"
+                    className="il-btn il-btn-purple"
+                    style={{ width: "100%", marginTop: 10 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenPoster({
+                        mode: "champion",
+                        template: "gold",
+                        title: championTeam,
+                        subtitle: clubName + " TOURNAMENT CHAMPIONS",
+                        teamA: championTeam,
+                        highlightLine: "OFFICIAL KNOCKOUT CUP WINNERS",
+                        statsLine: `Defeated ${championTeam === sf1Winner ? sf2Winner : sf1Winner} in the Grand Final`,
+                      });
+                    }}
+                  >
+                    <Download size={14} /> Generate Champion Poster 🏆
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {tourneyTab === "records" && (
+          <div style={{ display: "grid", gap: 8 }}>
+            {[
+              { title: "👑 All-Time MVP Leader", name: topMvp?.name || "—", val: `${topMvp?.mvpPoints || 0} MVP Pts` },
+              { title: "🧡 Most Career Runs", name: topBatter?.name || "—", val: `${topBatter?.runs || 0} Runs` },
+              { title: "💜 Most Career Wickets", name: topBowler?.name || "—", val: `${topBowler?.wickets || 0} Wickets` },
+              { title: "💥 Most Career Sixes", name: topSixer?.name || "—", val: `${topSixer?.sixes || 0} Sixes` },
+              { title: "🔥 Highest Individual Score", name: highestSingle?.name || "—", val: `${highestSingle?.highestScore || 0} Runs` },
+              { title: "🎯 Best Bowling Spell", name: bestBowl?.name || "—", val: `${bestBowl?.bestBowlWkts || 0}/${bestBowl?.bestBowlRuns ?? 0}` },
+            ].map((rec) => (
+              <div key={rec.title} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 11px", borderRadius: 10, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(251,191,36,0.3)", fontSize: 12 }}>
+                <div>
+                  <div style={{ fontSize: 10, color: "#fbbf24", fontWeight: 800 }}>{rec.title}</div>
+                  <strong>{rec.name}</strong>
+                </div>
+                <span style={{ fontWeight: 900, color: "#34d399", fontSize: 13 }}>{rec.val}</span>
+              </div>
+            ))}
+            <div style={{ fontSize: 11, color: "var(--muted)", textAlign: "center" }}>
+              Total Archived Matches: {matchHistory.length}
+            </div>
+          </div>
+        )}
+
+        {tourneyTab === "synergy" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div style={{ padding: 11, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(56,189,248,0.4)" }}>
+              <div style={{ fontSize: 11, fontWeight: 900, color: "#7dd3fc", marginBottom: 4 }}>
+                🏏 RECOMMENDED POWERPLAY OPENING PAIR
+              </div>
+              <div style={{ fontSize: 13, fontWeight: 900, color: "#ffffff" }}>
+                1. {battersPool[0]?.name || "Opener 1"} &amp; 2. {battersPool[1]?.name || "Opener 2"}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>
+                Combined Runs: {(battersPool[0]?.runs || 0) + (battersPool[1]?.runs || 0)} • Combined Sixes:{" "}
+                {(battersPool[0]?.sixes || 0) + (battersPool[1]?.sixes || 0)}
+              </div>
+            </div>
+
+            <div style={{ padding: 11, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(251,191,36,0.4)" }}>
+              <div style={{ fontSize: 11, fontWeight: 900, color: "#fbbf24", marginBottom: 4 }}>
+                🎯 RECOMMENDED DEATH-OVER BOWLING DUO
+              </div>
+              <div style={{ fontSize: 13, fontWeight: 900, color: "#ffffff" }}>
+                1. {bowlersPool[0]?.name || "Bowler 1"} &amp; 2. {bowlersPool[1]?.name || "Bowler 2"}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>
+                Combined Wickets: {(bowlersPool[0]?.wickets || 0) + (bowlersPool[1]?.wickets || 0)} • Duck Wickets:{" "}
+                {(bowlersPool[0]?.duckWicketsTotal || 0) + (bowlersPool[1]?.duckWicketsTotal || 0)}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PlayerCareerDossierModal({
+  players,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  clubName: string;
+  onClose: () => void;
+}) {
+  const [selectedId, setSelectedId] = useState<string>(players[0]?.id || "");
+  const [simRuns, setSimRuns] = useState<string>("45");
+  const [simBalls, setSimBalls] = useState<string>("22");
+  const [simSixes, setSimSixes] = useState<string>("4");
+  const [simWickets, setSimWickets] = useState<string>("2");
+  const [copiedScout, setCopiedScout] = useState<boolean>(false);
+
+  const player = players.find((p) => p.id === selectedId) || players[0];
+  if (!player) return null;
+
+  const curSr = player.ballsFaced > 0 ? ((player.runs / player.ballsFaced) * 100).toFixed(1) : "0.0";
+  const curEcon = player.oversBowled > 0 ? (player.runsConceded / player.oversBowled).toFixed(2) : "—";
+  const ovr = computePlayerOvrRating(player);
+
+  const addR = Math.max(0, Number(simRuns) || 0);
+  const addB = Math.max(0, Number(simBalls) || 0);
+  const add6 = Math.max(0, Number(simSixes) || 0);
+  const addW = Math.max(0, Number(simWickets) || 0);
+  const projRuns = player.runs + addR;
+  const projBalls = player.ballsFaced + addB;
+  const projSr = projBalls > 0 ? ((projRuns / projBalls) * 100).toFixed(1) : "0.0";
+  const projMvpGain = addR + add6 * 4 + addW * 25;
+  const projMvp = player.mvpPoints + projMvpGain;
+
+  const scoutingReport = [
+    `🧬 ${clubName} PLAYER SCOUTING DOSSIER`,
+    `Player: #${player.jerseyNo} ${player.name} (${player.role})`,
+    `OVR Rating: ${ovr} | Badge: ${player.funAward} (${player.badgeRarity || "Common"})`,
+    `Career Batting: ${player.runs} Runs (${player.ballsFaced} balls) • SR ${curSr} • 4s:${player.fours} 6s:${player.sixes}`,
+    `Career Bowling: ${player.wickets} Wkts (${player.oversBowled} ov) • Econ ${curEcon}`,
+    `Career MVP: ${player.mvpPoints} pts | Auction MVP: ${player.auctionMvpPoints || 0} pts`,
+  ].join("\n");
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#38bdf8", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • SCOUTING &amp; WHAT-IF SIMULATOR
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🧬 Player Career Dossier</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <select
+          className="il-select"
+          style={{ marginBottom: 12 }}
+          value={player.id}
+          onChange={(e) => setSelectedId(e.target.value)}
+        >
+          {players.map((p) => (
+            <option key={p.id} value={p.id}>
+              #{p.jerseyNo} {p.name} ({p.role} • {p.mvpPoints} MVP)
+            </option>
+          ))}
+        </select>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 12, padding: 12, borderRadius: 14, background: "rgba(2,6,23,0.82)", border: "1px solid rgba(251,191,36,0.45)", marginBottom: 12 }}>
+          <PlayerAvatar playerId={player.id} name={player.name} size={64} rounded borderColor="#fbbf24" />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontWeight: 900, fontSize: 17 }}>
+              {player.name} <span style={{ color: "#fbbf24" }}>#{player.jerseyNo}</span>
+            </div>
+            <div style={{ fontSize: 11, color: "#7dd3fc", fontWeight: 700 }}>
+              {player.role} • OVR {ovr} • {player.funAward}
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+              <span className="il-pill" style={{ background: "rgba(56,189,248,0.2)", color: "#7dd3fc", fontSize: 9 }}>
+                SR {curSr}
+              </span>
+              <span className="il-pill" style={{ background: "rgba(52,211,153,0.2)", color: "#6ee7b7", fontSize: 9 }}>
+                ECON {curEcon}
+              </span>
+              <span className="il-pill" style={{ background: "rgba(251,191,36,0.2)", color: "#fde68a", fontSize: 9 }}>
+                {player.mvpPoints} MVP
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div style={{ padding: 12, borderRadius: 14, background: "rgba(15,29,66,0.75)", border: "1px solid rgba(56,189,248,0.4)", marginBottom: 12 }}>
+          <div style={{ fontSize: 11, fontWeight: 900, color: "#fde68a", marginBottom: 8 }}>
+            🔮 WHAT-IF NEXT MATCH PROJECTION SIMULATOR
+          </div>
+          <div className="il-grid-4" style={{ gap: 6, marginBottom: 10 }}>
+            <div>
+              <label style={{ fontSize: 9, color: "var(--muted)", fontWeight: 800 }}>RUNS</label>
+              <input className="il-input" type="number" style={{ padding: "5px 7px", fontSize: 12 }} value={simRuns} onChange={(e) => setSimRuns(e.target.value)} />
+            </div>
+            <div>
+              <label style={{ fontSize: 9, color: "var(--muted)", fontWeight: 800 }}>BALLS</label>
+              <input className="il-input" type="number" style={{ padding: "5px 7px", fontSize: 12 }} value={simBalls} onChange={(e) => setSimBalls(e.target.value)} />
+            </div>
+            <div>
+              <label style={{ fontSize: 9, color: "var(--muted)", fontWeight: 800 }}>SIXES</label>
+              <input className="il-input" type="number" style={{ padding: "5px 7px", fontSize: 12 }} value={simSixes} onChange={(e) => setSimSixes(e.target.value)} />
+            </div>
+            <div>
+              <label style={{ fontSize: 9, color: "var(--muted)", fontWeight: 800 }}>WICKETS</label>
+              <input className="il-input" type="number" style={{ padding: "5px 7px", fontSize: 12 }} value={simWickets} onChange={(e) => setSimWickets(e.target.value)} />
+            </div>
+          </div>
+
+          <div className="il-grid-3" style={{ gap: 6, textAlign: "center" }}>
+            <div style={{ background: "rgba(2,6,23,0.78)", padding: 8, borderRadius: 10 }}>
+              <div style={{ fontSize: 9, color: "var(--muted)" }}>PROJECTED RUNS</div>
+              <div style={{ fontWeight: 900, fontSize: 15, color: "#38bdf8" }}>{projRuns}</div>
+            </div>
+            <div style={{ background: "rgba(2,6,23,0.78)", padding: 8, borderRadius: 10 }}>
+              <div style={{ fontSize: 9, color: "var(--muted)" }}>PROJECTED SR</div>
+              <div style={{ fontWeight: 900, fontSize: 15, color: "#34d399" }}>{projSr}</div>
+            </div>
+            <div style={{ background: "rgba(2,6,23,0.78)", padding: 8, borderRadius: 10 }}>
+              <div style={{ fontSize: 9, color: "var(--muted)" }}>PROJECTED MVP</div>
+              <div style={{ fontWeight: 900, fontSize: 15, color: "#fbbf24" }}>{projMvp} (+{projMvpGain})</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="il-btn il-btn-gold"
+            onClick={() => {
+              if (typeof navigator !== "undefined" && navigator.clipboard) {
+                navigator.clipboard.writeText(scoutingReport).catch(() => {});
+              }
+              setCopiedScout(true);
+              window.setTimeout(() => setCopiedScout(false), 1800);
+            }}
+          >
+            {copiedScout ? <Check size={14} /> : <Copy size={14} />}
+            {copiedScout ? "Dossier Copied!" : "Copy Scouting Card"}
+          </button>
+          <a
+            href={"https://wa.me/?text=" + encodeURIComponent(scoutingReport)}
+            target="_blank"
+            rel="noreferrer"
+            className="il-btn il-btn-emerald"
+            style={{ textDecoration: "none" }}
+          >
+            <Share2 size={14} /> Share WhatsApp
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ClubMatchSchedulerAndAttendanceHubModal({
+  players,
+  poll,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  poll: PollVote[];
+  clubName: string;
+  onClose: () => void;
+}) {
+  const [subView, setSubView] = useState<"rsvp" | "lineup">("rsvp");
+  const [copiedReminder, setCopiedReminder] = useState<boolean>(false);
+
+  const inPlayers = players.filter((p) => poll.some((v) => v.playerId === p.id && v.choice === "IN"));
+  const maybePlayers = players.filter((p) => poll.some((v) => v.playerId === p.id && v.choice === "MAYBE"));
+  const outPlayers = players.filter((p) => poll.some((v) => v.playerId === p.id && v.choice === "OUT"));
+  const pendingPlayers = players.filter((p) => !poll.some((v) => v.playerId === p.id));
+
+  const activePool = inPlayers.length >= 4 ? inPlayers : players;
+  const sortedByBat = [...activePool].sort((a, b) => b.runs - a.runs || b.mvpPoints - a.mvpPoints);
+  const sortedByBowl = [...activePool].sort((a, b) => b.wickets - a.wickets || b.mvpPoints - a.mvpPoints);
+
+  const reminderMsg = [
+    `🏏 ${clubName} MATCHDAY RSVP REMINDER`,
+    `Confirmed IN (${inPlayers.length}): ${inPlayers.map((p) => p.name.split(" ")[0]).join(", ") || "None yet"}`,
+    pendingPlayers.length > 0
+      ? `Pending Vote (${pendingPlayers.length}): ${pendingPlayers.map((p) => "@" + p.name.split(" ")[0]).join(" ")} — Please mark IN or OUT on the app!`
+      : "All squad members have voted!",
+  ].join("\n");
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#fbbf24", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • SQUAD AVAILABILITY &amp; BATTING ORDER
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>📋 RSVP Matrix &amp; Auto-Lineup</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 6, marginBottom: 12 }}>
+          <button
+            type="button"
+            className={"il-btn " + (subView === "rsvp" ? "il-btn-gold" : "")}
+            style={{ fontSize: 11 }}
+            onClick={() => setSubView("rsvp")}
+          >
+            ✅ RSVP Matrix ({inPlayers.length} IN)
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (subView === "lineup" ? "il-btn-primary" : "")}
+            style={{ fontSize: 11 }}
+            onClick={() => setSubView("lineup")}
+          >
+            🏏 Auto Batting &amp; Bowling Order
+          </button>
+        </div>
+
+        {subView === "rsvp" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div className="il-grid-4" style={{ gap: 6, textAlign: "center" }}>
+              <div style={{ background: "rgba(16,185,129,0.18)", padding: 8, borderRadius: 10, border: "1px solid rgba(52,211,153,0.4)" }}>
+                <div style={{ fontSize: 9, color: "#6ee7b7", fontWeight: 800 }}>IN</div>
+                <div style={{ fontWeight: 900, fontSize: 18 }}>{inPlayers.length}</div>
+              </div>
+              <div style={{ background: "rgba(245,158,11,0.18)", padding: 8, borderRadius: 10, border: "1px solid rgba(251,191,36,0.4)" }}>
+                <div style={{ fontSize: 9, color: "#fde68a", fontWeight: 800 }}>MAYBE</div>
+                <div style={{ fontWeight: 900, fontSize: 18 }}>{maybePlayers.length}</div>
+              </div>
+              <div style={{ background: "rgba(225,29,72,0.18)", padding: 8, borderRadius: 10, border: "1px solid rgba(251,113,133,0.4)" }}>
+                <div style={{ fontSize: 9, color: "#fda4af", fontWeight: 800 }}>OUT</div>
+                <div style={{ fontWeight: 900, fontSize: 18 }}>{outPlayers.length}</div>
+              </div>
+              <div style={{ background: "rgba(148,163,184,0.16)", padding: 8, borderRadius: 10, border: "1px solid var(--border)" }}>
+                <div style={{ fontSize: 9, color: "#cbd5e1", fontWeight: 800 }}>PENDING</div>
+                <div style={{ fontWeight: 900, fontSize: 18 }}>{pendingPlayers.length}</div>
+              </div>
+            </div>
+
+            {pendingPlayers.length > 0 && (
+              <div style={{ padding: 10, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(251,191,36,0.35)" }}>
+                <div style={{ fontSize: 10, fontWeight: 900, color: "#fde68a", marginBottom: 6 }}>
+                  WAITING FOR VOTE ({pendingPlayers.length})
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                  {pendingPlayers.map((p) => (
+                    <span key={p.id} className="il-pill" style={{ background: "rgba(148,163,184,0.2)", color: "#e2e8f0" }}>
+                      #{p.jerseyNo} {p.name.split(" ")[0]}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="il-grid-2" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="il-btn il-btn-gold"
+                onClick={() => {
+                  if (typeof navigator !== "undefined" && navigator.clipboard) {
+                    navigator.clipboard.writeText(reminderMsg).catch(() => {});
+                  }
+                  setCopiedReminder(true);
+                  window.setTimeout(() => setCopiedReminder(false), 1800);
+                }}
+              >
+                {copiedReminder ? <Check size={14} /> : <Copy size={14} />}
+                {copiedReminder ? "Copied Reminder!" : "Copy RSVP Reminder"}
+              </button>
+              <a
+                href={"https://wa.me/?text=" + encodeURIComponent(reminderMsg)}
+                target="_blank"
+                rel="noreferrer"
+                className="il-btn il-btn-emerald"
+                style={{ textDecoration: "none" }}
+              >
+                <Share2 size={14} /> Ping on WhatsApp
+              </a>
+            </div>
+          </div>
+        )}
+
+        {subView === "lineup" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <div style={{ padding: 10, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(56,189,248,0.4)" }}>
+              <div style={{ fontSize: 10, fontWeight: 900, color: "#7dd3fc", marginBottom: 6 }}>
+                🏏 RECOMMENDED BATTING ORDER ({activePool.length} AVAILABLE)
+              </div>
+              <div style={{ display: "grid", gap: 4, maxHeight: 165, overflowY: "auto" }}>
+                {sortedByBat.map((pl, idx) => (
+                  <div key={pl.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, padding: "4px 8px", borderRadius: 8, background: "rgba(15,29,66,0.7)" }}>
+                    <span>
+                      <strong style={{ color: "#fbbf24" }}>#{idx + 1}</strong> {pl.name}
+                    </span>
+                    <span style={{ fontSize: 10, color: "#cbd5e1" }}>
+                      {idx < 2 ? "Opener" : idx < 5 ? "Middle Order" : "Finisher"} • {pl.runs} R
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ padding: 10, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(52,211,153,0.4)" }}>
+              <div style={{ fontSize: 10, fontWeight: 900, color: "#6ee7b7", marginBottom: 6 }}>
+                🎯 TOP BOWLING SPELL ROTATION
+              </div>
+              <div style={{ display: "grid", gap: 4, maxHeight: 130, overflowY: "auto" }}>
+                {sortedByBowl.slice(0, 5).map((pl, idx) => (
+                  <div key={pl.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, padding: "4px 8px", borderRadius: 8, background: "rgba(15,29,66,0.7)" }}>
+                    <span>
+                      <strong style={{ color: "#34d399" }}>Bowler {idx + 1}:</strong> {pl.name}
+                    </span>
+                    <span style={{ fontSize: 10, color: "#fde68a" }}>{pl.wickets} Wkts</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AuctionStrategyAndPursePlannerModal({
+  players,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  clubName: string;
+  onClose: () => void;
+}) {
+  const [totalPurse, setTotalPurse] = useState<string>("30000");
+  const [targetSquadSize, setTargetSquadSize] = useState<string>("6");
+  const [marqueeAllocPct, setMarqueeAllocPct] = useState<number>(45);
+  const [allRounderAllocPct, setAllRounderAllocPct] = useState<number>(35);
+
+  const purseNum = Math.max(1000, Number(totalPurse) || 30000);
+  const squadNum = Math.max(2, Number(targetSquadSize) || 6);
+  const bowlerAllocPct = Math.max(5, 100 - marqueeAllocPct - allRounderAllocPct);
+  const marqueeCoins = Math.round((purseNum * marqueeAllocPct) / 100);
+  const arCoins = Math.round((purseNum * allRounderAllocPct) / 100);
+  const bowlCoins = Math.max(0, purseNum - marqueeCoins - arCoins);
+  const avgPerPlayer = Math.round(purseNum / squadNum);
+
+  const valuePicks = [...players]
+    .map((p) => {
+      const base = 100 + Math.min(900, Math.floor(p.mvpPoints / 15) * 100);
+      const ovr = computePlayerOvrRating(p);
+      const valueRatio = Number((ovr / (base / 100)).toFixed(1));
+      return { player: p, base, ovr, valueRatio };
+    })
+    .sort((a, b) => b.valueRatio - a.valueRatio);
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#fbbf24", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • CAPTAIN BIDDING CALCULATOR
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🪙 Auction Purse &amp; Value Planner</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 8, marginBottom: 10 }}>
+          <div>
+            <label style={{ fontSize: 10, color: "var(--muted)", fontWeight: 800 }}>STARTING PURSE (LC)</label>
+            <input className="il-input" type="number" value={totalPurse} onChange={(e) => setTotalPurse(e.target.value)} />
+          </div>
+          <div>
+            <label style={{ fontSize: 10, color: "var(--muted)", fontWeight: 800 }}>TARGET SQUAD SIZE</label>
+            <input className="il-input" type="number" value={targetSquadSize} onChange={(e) => setTargetSquadSize(e.target.value)} />
+          </div>
+        </div>
+
+        <div style={{ padding: 12, borderRadius: 12, background: "rgba(2,6,23,0.82)", border: "1px solid rgba(251,191,36,0.4)", marginBottom: 12 }}>
+          <div style={{ fontSize: 11, fontWeight: 900, color: "#fde68a", marginBottom: 8 }}>
+            BUDGET SPLIT SLIDERS • AVG {avgPerPlayer.toLocaleString()} LC / PLAYER
+          </div>
+          <div style={{ display: "grid", gap: 8, fontSize: 11 }}>
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span>Marquee Batters ({marqueeAllocPct}%)</span>
+                <strong style={{ color: "#38bdf8" }}>{marqueeCoins.toLocaleString()} LC</strong>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={70}
+                value={marqueeAllocPct}
+                onChange={(e) => setMarqueeAllocPct(Number(e.target.value))}
+                style={{ width: "100%", accentColor: "#38bdf8" }}
+              />
+            </div>
+            <div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span>All-Rounders ({allRounderAllocPct}%)</span>
+                <strong style={{ color: "#fbbf24" }}>{arCoins.toLocaleString()} LC</strong>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={70}
+                value={allRounderAllocPct}
+                onChange={(e) => setAllRounderAllocPct(Number(e.target.value))}
+                style={{ width: "100%", accentColor: "#fbbf24" }}
+              />
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", color: "#34d399", fontWeight: 800 }}>
+              <span>Bowlers &amp; Backup Reserve ({bowlerAllocPct}%)</span>
+              <span>{bowlCoins.toLocaleString()} LC</span>
+            </div>
+          </div>
+        </div>
+
+        <div style={{ fontSize: 10, fontWeight: 900, color: "#7dd3fc", marginBottom: 6 }}>
+          💎 TOP HIGH-VALUE BARGAIN PICKS (OVR PER 100 LC BASE)
+        </div>
+        <div style={{ display: "grid", gap: 5, maxHeight: 185, overflowY: "auto" }}>
+          {valuePicks.map((vp) => (
+            <div key={vp.player.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 9px", borderRadius: 9, background: "rgba(2,6,23,0.78)", fontSize: 12 }}>
+              <span>
+                <strong>#{vp.player.jerseyNo} {vp.player.name}</strong>{" "}
+                <span style={{ fontSize: 10, color: "var(--muted)" }}>({vp.player.role})</span>
+              </span>
+              <span style={{ color: "#34d399", fontWeight: 800 }}>
+                OVR {vp.ovr} @ {vp.base} LC
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ClubTreasuryAnalyticsAndLedgerHubModal({
+  players,
+  treasury,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  treasury: TreasuryEntry[];
+  clubName: string;
+  onClose: () => void;
+}) {
+  const totalCredits = treasury
+    .filter((t) => t.type === "CREDIT" || t.type === "ADVANCE")
+    .reduce((s, t) => s + t.amount, 0);
+  const totalExpenses = treasury
+    .filter((t) => t.type === "EXPENSE")
+    .reduce((s, t) => s + t.amount, 0);
+  const totalPendingDues = players.reduce((s, p) => s + p.finesDue, 0);
+  const totalAdvance = players.reduce((s, p) => s + p.advanceCredit, 0);
+  const netCash = totalCredits - totalExpenses;
+
+  const duesPlayers = [...players]
+    .filter((p) => p.finesDue > 0)
+    .sort((a, b) => b.finesDue - a.finesDue);
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#34d399", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • TREASURY HEALTH &amp; DUES AUDIT
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>💳 Club Finance Intelligence</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 8, marginBottom: 12 }}>
+          <div style={{ padding: 10, borderRadius: 12, background: "rgba(16,185,129,0.16)", border: "1px solid rgba(52,211,153,0.4)" }}>
+            <div style={{ fontSize: 10, color: "#6ee7b7", fontWeight: 800 }}>NET CASH IN HAND</div>
+            <div style={{ fontSize: 22, fontWeight: 900 }}>Rs.{netCash.toLocaleString()}</div>
+          </div>
+          <div style={{ padding: 10, borderRadius: 12, background: "rgba(225,29,72,0.16)", border: "1px solid rgba(251,113,133,0.4)" }}>
+            <div style={{ fontSize: 10, color: "#fda4af", fontWeight: 800 }}>PENDING PLAYER DUES</div>
+            <div style={{ fontSize: 22, fontWeight: 900 }}>Rs.{totalPendingDues.toLocaleString()}</div>
+          </div>
+          <div style={{ padding: 10, borderRadius: 12, background: "rgba(56,189,248,0.16)", border: "1px solid rgba(56,189,248,0.4)" }}>
+            <div style={{ fontSize: 10, color: "#7dd3fc", fontWeight: 800 }}>TOTAL CREDITS</div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>Rs.{totalCredits.toLocaleString()}</div>
+          </div>
+          <div style={{ padding: 10, borderRadius: 12, background: "rgba(245,158,11,0.16)", border: "1px solid rgba(251,191,36,0.4)" }}>
+            <div style={{ fontSize: 10, color: "#fde68a", fontWeight: 800 }}>PLAYER ADVANCES</div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>Rs.{totalAdvance.toLocaleString()}</div>
+          </div>
+        </div>
+
+        <div style={{ fontSize: 11, fontWeight: 900, color: "#fbbf24", marginBottom: 6 }}>
+          PENDING DUES BREAKDOWN ({duesPlayers.length} PLAYERS)
+        </div>
+        {duesPlayers.length === 0 ? (
+          <div style={{ padding: 12, borderRadius: 10, background: "rgba(2,6,23,0.75)", fontSize: 12, color: "#6ee7b7", textAlign: "center" }}>
+            All squad members have zero pending dues!
+          </div>
+        ) : (
+          <div style={{ display: "grid", gap: 5, maxHeight: 190, overflowY: "auto" }}>
+            {duesPlayers.map((pl) => (
+              <div key={pl.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "7px 10px", borderRadius: 9, background: "rgba(2,6,23,0.8)", fontSize: 12 }}>
+                <span>
+                  <strong>#{pl.jerseyNo} {pl.name}</strong>
+                </span>
+                <span style={{ color: "#fb7185", fontWeight: 900 }}>Rs.{pl.finesDue}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function BowlingSpellAndLineLengthAnalyzerModal({
+  players,
+  liveMatch,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  liveMatch: LiveMatch | null;
+  clubName: string;
+  onClose: () => void;
+}) {
+  const [selectedPitchCell, setSelectedPitchCell] = useState<string>("Yorker • Off Stump");
+  const [targetBowlerId, setTargetBowlerId] = useState<string>(players[0]?.id || "");
+  const [spellNotes, setSpellNotes] = useState<string>("Bowl wide yorkers outside off-stump in death overs.");
+
+  const pitchZones = [
+    ["Short • Leg", "Short • Middle", "Short • Off"],
+    ["Good Length • Leg", "Good Length • Middle", "Good Length • Off"],
+    ["Full • Leg", "Full • Middle", "Full • Off"],
+    ["Yorker • Leg Stump", "Yorker • Middle Stump", "Yorker • Off Stump"],
+  ];
+
+  const liveBowlersList = liveMatch ? Object.values(liveMatch.bowlers) : [];
+  const chosenBowler = players.find((p) => p.id === targetBowlerId) || players[0];
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#fb7185", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • PITCH MAP &amp; BOWLING SPELLS
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🎯 Bowling Pitch Map &amp; Spell Lab</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <select
+          className="il-select"
+          style={{ marginBottom: 10 }}
+          value={targetBowlerId}
+          onChange={(e) => setTargetBowlerId(e.target.value)}
+        >
+          {players.map((p) => (
+            <option key={p.id} value={p.id}>
+              #{p.jerseyNo} {p.name} ({p.wickets} Wkts • {p.oversBowled} Ov)
+            </option>
+          ))}
+        </select>
+
+        {chosenBowler && (
+          <div style={{ padding: 10, borderRadius: 12, background: "rgba(2,6,23,0.8)", border: "1px solid rgba(251,113,133,0.4)", marginBottom: 10, fontSize: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800 }}>
+              <span>{chosenBowler.name}</span>
+              <span style={{ color: "#34d399" }}>
+                Economy:{" "}
+                {chosenBowler.oversBowled > 0
+                  ? (chosenBowler.runsConceded / chosenBowler.oversBowled).toFixed(2)
+                  : "N/A"}
+              </span>
+            </div>
+            <div style={{ fontSize: 11, color: "#fde68a", marginTop: 4 }}>
+              Target Zone: <strong>{selectedPitchCell}</strong>
+            </div>
+          </div>
+        )}
+
+        <div style={{ background: "rgba(180,83,9,0.2)", padding: 10, borderRadius: 14, border: "1px solid rgba(251,191,36,0.45)", marginBottom: 10 }}>
+          <div style={{ fontSize: 10, fontWeight: 900, color: "#fde68a", marginBottom: 6, textAlign: "center" }}>
+            TAP PITCH LENGTH &amp; LINE TARGET ZONE
+          </div>
+          <div style={{ display: "grid", gap: 5 }}>
+            {pitchZones.map((row, rIdx) => (
+              <div key={rIdx} className="il-grid-3" style={{ gap: 5 }}>
+                {row.map((cell) => {
+                  const active = selectedPitchCell === cell;
+                  return (
+                    <button
+                      key={cell}
+                      type="button"
+                      className={"il-btn " + (active ? "il-btn-gold" : "")}
+                      style={{ padding: "8px 4px", fontSize: 10 }}
+                      onClick={() => {
+                        setSelectedPitchCell(cell);
+                        playStadiumSfx("tick");
+                      }}
+                    >
+                      {cell}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <input
+          className="il-input"
+          style={{ fontSize: 12, marginBottom: 10 }}
+          value={spellNotes}
+          onChange={(e) => setSpellNotes(e.target.value)}
+          placeholder="Captain's bowling plan note..."
+        />
+
+        {liveBowlersList.length > 0 && (
+          <div style={{ display: "grid", gap: 4, maxHeight: 110, overflowY: "auto" }}>
+            {liveBowlersList.map((bw) => (
+              <div key={bw.name} style={{ display: "flex", justifyContent: "space-between", fontSize: 11, padding: "5px 8px", borderRadius: 8, background: "rgba(2,6,23,0.75)" }}>
+                <strong>{bw.name}</strong>
+                <span style={{ color: "#7dd3fc" }}>
+                  {bw.wickets}/{bw.runs} ({formatOvers(bw.balls)} ov) • Dots: {bw.dotBalls || 0}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function MatchHighlightsAndMomentVaultModal({
+  liveMatch,
+  matchHistory,
+  clubName,
+  onClose,
+}: {
+  liveMatch: LiveMatch | null;
+  matchHistory: CompletedMatch[];
+  clubName: string;
+  onClose: () => void;
+}) {
+  const [filterKind, setFilterKind] = useState<"all" | "boundaries" | "wickets">("all");
+  const [copiedReel, setCopiedReel] = useState<boolean>(false);
+
+  const liveEvents = (liveMatch?.history || []).filter((ev) => {
+    if (filterKind === "boundaries") return ev.runs >= 4;
+    if (filterKind === "wickets") return ev.isWicket;
+    return true;
+  });
+
+  const reelScript = [
+    `🎬 ${clubName} YOUTUBE SHORTS / REELS HIGHLIGHT SCRIPT`,
+    liveMatch
+      ? `Match: ${liveMatch.title} (${liveMatch.battingTeam} ${liveMatch.runs}/${liveMatch.wickets})`
+      : `Season Archive: ${matchHistory.length} Matches Played`,
+    "",
+    ...liveEvents.slice(0, 8).map(
+      (ev) =>
+        `• Ov ${ev.over + 1}.${ev.ballInOver}: ${
+          ev.isWicket
+            ? `WICKET! ${ev.batsman} dismissed by ${ev.bowler}`
+            : ev.runs >= 6
+            ? `MASSIVE SIX by ${ev.batsman} off ${ev.bowler}!`
+            : ev.runs === 4
+            ? `CRACKING FOUR by ${ev.batsman}!`
+            : `${ev.runs} run(s) by ${ev.batsman}`
+        }`
+    ),
+  ].join("\n");
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#c084fc", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • KEY MOMENTS &amp; REEL SCRIPT GENERATOR
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🎬 Match Highlights &amp; Moment Vault</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-3" style={{ gap: 6, marginBottom: 10 }}>
+          <button
+            type="button"
+            className={"il-btn " + (filterKind === "all" ? "il-btn-gold" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setFilterKind("all")}
+          >
+            All Balls ({liveMatch?.history.length || 0})
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (filterKind === "boundaries" ? "il-btn-primary" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setFilterKind("boundaries")}
+          >
+            4s &amp; 6s Only
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (filterKind === "wickets" ? "il-btn-danger" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setFilterKind("wickets")}
+          >
+            Wickets Only
+          </button>
+        </div>
+
+        <div style={{ display: "grid", gap: 5, maxHeight: 220, overflowY: "auto", marginBottom: 12 }}>
+          {liveEvents.length === 0 ? (
+            <div style={{ padding: 14, borderRadius: 10, background: "rgba(2,6,23,0.75)", fontSize: 12, color: "var(--muted)", textAlign: "center" }}>
+              No live match events recorded yet. Start scoring to capture key moments automatically!
+            </div>
+          ) : (
+            liveEvents.map((ev) => (
+              <div
+                key={ev.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "7px 10px",
+                  borderRadius: 9,
+                  background: ev.isWicket
+                    ? "rgba(225,29,72,0.2)"
+                    : ev.runs >= 6
+                    ? "rgba(245,158,11,0.2)"
+                    : "rgba(2,6,23,0.8)",
+                  fontSize: 12,
+                }}
+              >
+                <span>
+                  <strong style={{ color: "#fbbf24" }}>Ov {ev.over + 1}.{ev.ballInOver}</strong> • {ev.batsman} vs {ev.bowler}
+                </span>
+                <strong style={{ color: ev.isWicket ? "#fda4af" : "#34d399" }}>
+                  {ev.isWicket ? "WICKET" : ev.runs + " R"}
+                </strong>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="il-btn il-btn-gold"
+            onClick={() => {
+              if (typeof navigator !== "undefined" && navigator.clipboard) {
+                navigator.clipboard.writeText(reelScript).catch(() => {});
+              }
+              setCopiedReel(true);
+              window.setTimeout(() => setCopiedReel(false), 1800);
+            }}
+          >
+            {copiedReel ? <Check size={14} /> : <Copy size={14} />}
+            {copiedReel ? "Reel Script Copied!" : "Copy Shorts/Reel Script"}
+          </button>
+          <a
+            href={"https://wa.me/?text=" + encodeURIComponent(reelScript)}
+            target="_blank"
+            rel="noreferrer"
+            className="il-btn il-btn-emerald"
+            style={{ textDecoration: "none" }}
+          >
+            <Share2 size={14} /> Share Highlights
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+function ClubEquipmentAndSeasonRoadmapHubModal({
+  players,
+  clubName,
+  matchHistory,
+  onClose,
+}: {
+  players: Player[];
+  clubName: string;
+  matchHistory: CompletedMatch[];
+  onClose: () => void;
+}) {
+  const [activeSection, setActiveSection] = useState<"equipment" | "roadmap" | "audit">("equipment");
+  const [newGearName, setNewGearName] = useState<string>("");
+  const [newGearQty, setNewGearQty] = useState<string>("2");
+  const [copiedSchedule, setCopiedSchedule] = useState<boolean>(false);
+  const [gearList, setGearList] = useState<
+    { id: string; item: string; qty: number; condition: "Match Ready" | "Needs Repair" | "Low Stock"; owner: string }[]
+  >([
+    { id: "g1", item: "English/Kashmir Willow Bats (Fevicol SH + Thread Reinforced)", qty: 4, condition: "Match Ready", owner: "Gaurav Lalwani" },
+    { id: "g2", item: "High-Bounce Wind Balls (Yellow/Red)", qty: 6, condition: "Match Ready", owner: "Club Kit Bag" },
+    { id: "g3", item: "Heavy Turf Base Stumps & Bails Set", qty: 2, condition: "Match Ready", owner: "Granth Sharma" },
+    { id: "g4", item: "Boundary Marker Cones (Neon)", qty: 12, condition: "Low Stock", owner: "Club Kit Bag" },
+    { id: "g5", item: "Fevicol SH & Synthetic Repair Thread Spool", qty: 1, condition: "Match Ready", owner: "Gaurav Lalwani" },
+  ]);
+
+  const milestones = [
+    {
+      phase: "Phase 1 • Squad & Auction",
+      title: "30,000 LC IPL Mega Auction & Captain Spin",
+      status: "Active",
+      detail: "Draft balanced franchises, assign captains, and lock Auction MVP slabs.",
+    },
+    {
+      phase: "Phase 2 • League Stage",
+      title: "Weekend Turf Clashes & Rivalry Series",
+      status: matchHistory.length > 0 ? `${matchHistory.length} Played` : "Upcoming",
+      detail: "Track Orange Cap, Purple Cap, and Player Impact Rating (PIR) after every match.",
+    },
+    {
+      phase: "Phase 3 • Monthly Rotation",
+      title: "29th of Every Month • Admin Spin Wheel",
+      status: "Monthly Cycle",
+      detail: "Permanent Admin spins the wheel to crown the Monthly Co-Admin.",
+    },
+    {
+      phase: "Phase 4 • Championship",
+      title: "Knockout Semi-Finals & Grand Final",
+      status: "Finals",
+      detail: "Top 4 franchises battle for the official Championship Trophy & Poster.",
+    },
+  ];
+
+  const auditRows = players.map((p) => {
+    const sr = p.ballsFaced > 0 ? ((p.runs / p.ballsFaced) * 100).toFixed(1) : "0.0";
+    const econ = p.oversBowled > 0 ? (p.runsConceded / p.oversBowled).toFixed(2) : "—";
+    const totalMvp = p.mvpPoints;
+    const aucMvp = p.auctionMvpPoints || 0;
+    const matchMvp = Math.max(0, totalMvp - aucMvp);
+    return {
+      player: p,
+      sr,
+      econ,
+      totalMvp,
+      aucMvp,
+      matchMvp,
+    };
+  });
+
+  const handleAddGear = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newGearName.trim()) return;
+    setGearList((prev) => [
+      {
+        id: uid("gear"),
+        item: newGearName.trim(),
+        qty: Math.max(1, Number(newGearQty) || 1),
+        condition: "Match Ready",
+        owner: "Club Kit Bag",
+      },
+      ...prev,
+    ]);
+    setNewGearName("");
+    setNewGearQty("2");
+  };
+
+  const roadmapShareText = [
+    `🗓️ ${clubName} SEASON ROADMAP & KIT STATUS`,
+    ...milestones.map((m) => `• ${m.phase}: ${m.title} (${m.status})`),
+    "",
+    `🎒 Match Kit Ready: ${gearList.filter((g) => g.condition === "Match Ready").length}/${gearList.length} items verified`,
+  ].join("\n");
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 510 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#fbbf24", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • GEAR, SEASON PLAN &amp; STAT AUDIT
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>🎒 Kit Vault &amp; Season Roadmap</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-3" style={{ gap: 6, marginBottom: 12 }}>
+          <button
+            type="button"
+            className={"il-btn " + (activeSection === "equipment" ? "il-btn-gold" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setActiveSection("equipment")}
+          >
+            🎒 Kit &amp; Bat Vault
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (activeSection === "roadmap" ? "il-btn-primary" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setActiveSection("roadmap")}
+          >
+            🗓️ Season Roadmap
+          </button>
+          <button
+            type="button"
+            className={"il-btn " + (activeSection === "audit" ? "il-btn-emerald" : "")}
+            style={{ padding: "6px 4px", fontSize: 11 }}
+            onClick={() => setActiveSection("audit")}
+          >
+            📑 Stat &amp; MVP Audit
+          </button>
+        </div>
+
+        {activeSection === "equipment" && (
+          <div style={{ display: "grid", gap: 10 }}>
+            <form onSubmit={handleAddGear} style={{ display: "flex", gap: 6 }}>
+              <input
+                className="il-input"
+                style={{ flex: 1, fontSize: 12, padding: "6px 9px" }}
+                placeholder="Add cricket gear / bat / ball..."
+                value={newGearName}
+                onChange={(e) => setNewGearName(e.target.value)}
+              />
+              <input
+                className="il-input"
+                type="number"
+                style={{ width: 64, fontSize: 12, padding: "6px 8px" }}
+                value={newGearQty}
+                onChange={(e) => setNewGearQty(e.target.value)}
+              />
+              <button type="submit" className="il-btn il-btn-gold" style={{ padding: "6px 10px", fontSize: 11 }}>
+                <Plus size={13} /> Add
+              </button>
+            </form>
+
+            <div style={{ display: "grid", gap: 6, maxHeight: 240, overflowY: "auto" }}>
+              {gearList.map((g) => (
+                <div
+                  key={g.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    background: "rgba(2,6,23,0.8)",
+                    border: "1px solid var(--border)",
+                    fontSize: 12,
+                  }}
+                >
+                  <div>
+                    <strong>{g.item}</strong> <span style={{ color: "#fbbf24" }}>(x{g.qty})</span>
+                    <div style={{ fontSize: 10, color: "var(--muted)" }}>Holder: {g.owner}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className={"il-btn " + (g.condition === "Match Ready" ? "il-btn-emerald" : "il-btn-danger")}
+                    style={{ padding: "4px 8px", fontSize: 10 }}
+                    onClick={() =>
+                      setGearList((prev) =>
+                        prev.map((item) =>
+                          item.id === g.id
+                            ? {
+                                ...item,
+                                condition:
+                                  item.condition === "Match Ready"
+                                    ? "Needs Repair"
+                                    : item.condition === "Needs Repair"
+                                    ? "Low Stock"
+                                    : "Match Ready",
+                              }
+                            : item
+                        )
+                      )
+                    }
+                  >
+                    {g.condition}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {activeSection === "roadmap" && (
+          <div style={{ display: "grid", gap: 8 }}>
+            {milestones.map((m) => (
+              <div
+                key={m.phase}
+                style={{
+                  padding: 10,
+                  borderRadius: 12,
+                  background: "rgba(2,6,23,0.8)",
+                  border: "1px solid rgba(56,189,248,0.35)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontSize: 10, fontWeight: 900, color: "#7dd3fc" }}>{m.phase}</span>
+                  <span className="il-pill" style={{ background: "rgba(251,191,36,0.2)", color: "#fde68a", fontSize: 9 }}>
+                    {m.status}
+                  </span>
+                </div>
+                <div style={{ fontWeight: 900, fontSize: 13, marginTop: 3 }}>{m.title}</div>
+                <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>{m.detail}</div>
+              </div>
+            ))}
+
+            <div className="il-grid-2" style={{ gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="il-btn il-btn-gold"
+                onClick={() => {
+                  if (typeof navigator !== "undefined" && navigator.clipboard) {
+                    navigator.clipboard.writeText(roadmapShareText).catch(() => {});
+                  }
+                  setCopiedSchedule(true);
+                  window.setTimeout(() => setCopiedSchedule(false), 1800);
+                }}
+              >
+                {copiedSchedule ? <Check size={14} /> : <Copy size={14} />}
+                {copiedSchedule ? "Copied Plan!" : "Copy Roadmap"}
+              </button>
+              <a
+                href={"https://wa.me/?text=" + encodeURIComponent(roadmapShareText)}
+                target="_blank"
+                rel="noreferrer"
+                className="il-btn il-btn-emerald"
+                style={{ textDecoration: "none" }}
+              >
+                <Share2 size={14} /> Share WhatsApp
+              </a>
+            </div>
+          </div>
+        )}
+
+        {activeSection === "audit" && (
+          <div style={{ display: "grid", gap: 6, maxHeight: 300, overflowY: "auto" }}>
+            {auditRows.map((row) => (
+              <div
+                key={row.player.id}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "7px 10px",
+                  borderRadius: 9,
+                  background: "rgba(2,6,23,0.8)",
+                  fontSize: 11,
+                }}
+              >
+                <div>
+                  <strong>#{row.player.jerseyNo} {row.player.name}</strong>
+                  <div style={{ fontSize: 10, color: "var(--muted)" }}>
+                    SR {row.sr} • Econ {row.econ} • Match MVP: {row.matchMvp} | Auction MVP: {row.aucMvp}
+                  </div>
+                </div>
+                <span style={{ fontWeight: 900, color: "#fbbf24" }}>{row.totalMvp} MVP</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+function TeamBalanceAndMatchupSimulatorModal({
+  players,
+  scheduledMatch,
+  clubName,
+  onClose,
+}: {
+  players: Player[];
+  scheduledMatch: ScheduledMatch | null;
+  clubName: string;
+  onClose: () => void;
+}) {
+  const half = Math.max(2, Math.floor(players.length / 2));
+  const [teamAName, setTeamAName] = useState<string>(scheduledMatch?.teamAName || "Legends XI");
+  const [teamBName, setTeamBName] = useState<string>(scheduledMatch?.teamBName || "Strikers XI");
+  const [teamAIds, setTeamAIds] = useState<string[]>(() =>
+    scheduledMatch?.teamAIds?.length
+      ? scheduledMatch.teamAIds
+      : players.slice(0, half).map((p) => p.id)
+  );
+  const [teamBIds, setTeamBIds] = useState<string[]>(() =>
+    scheduledMatch?.teamBIds?.length
+      ? scheduledMatch.teamBIds
+      : players.slice(half, half * 2).map((p) => p.id)
+  );
+  const [copiedPreview, setCopiedPreview] = useState<boolean>(false);
+
+  const teamAPlayers = players.filter((p) => teamAIds.includes(p.id));
+  const teamBPlayers = players.filter((p) => teamBIds.includes(p.id));
+
+  const calcSquadStrength = (squad: Player[]) => {
+    const batRating = squad.reduce((s, p) => s + p.runs * 0.4 + p.sixes * 3 + p.fours * 1.5, 0);
+    const bowlRating = squad.reduce((s, p) => s + p.wickets * 14, 0);
+    const mvpTotal = squad.reduce((s, p) => s + p.mvpPoints, 0);
+    const avgOvr =
+      squad.length > 0
+        ? Math.round(squad.reduce((s, p) => s + computePlayerOvrRating(p), 0) / squad.length)
+        : 60;
+    const overallPower = Math.round(batRating + bowlRating + mvpTotal * 0.25 + avgOvr * 2);
+    return {
+      batRating: Math.round(batRating),
+      bowlRating: Math.round(bowlRating),
+      mvpTotal,
+      avgOvr,
+      overallPower,
+    };
+  };
+
+  const strA = calcSquadStrength(teamAPlayers);
+  const strB = calcSquadStrength(teamBPlayers);
+  const totalPower = Math.max(1, strA.overallPower + strB.overallPower);
+  const winProbA = Math.max(15, Math.min(85, Math.round((strA.overallPower / totalPower) * 100)));
+  const winProbB = 100 - winProbA;
+
+  const autoRebalance = () => {
+    const combined = [...teamAPlayers, ...teamBPlayers];
+    if (combined.length < 4) return;
+    const { teamA, teamB } = splitTeamsFairly(combined, false);
+    setTeamAIds(teamA.map((p) => p.id));
+    setTeamBIds(teamB.map((p) => p.id));
+    playStadiumSfx("bid");
+  };
+
+  const previewText = [
+    `⚔️ ${clubName} PRE-MATCH STRENGTH COMPARISON`,
+    `${teamAName} (OVR ${strA.avgOvr} • Win Edge ${winProbA}%) vs ${teamBName} (OVR ${strB.avgOvr} • Win Edge ${winProbB}%)`,
+    `• ${teamAName}: ${teamAPlayers.map((p) => p.name.split(" ")[0]).join(", ")}`,
+    `• ${teamBName}: ${teamBPlayers.map((p) => p.name.split(" ")[0]).join(", ")}`,
+  ].join("\n");
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div className="il-modal" style={{ maxWidth: 510 }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 10, color: "#38bdf8", fontWeight: 900, letterSpacing: "0.1em" }}>
+              {clubName} • PRE-MATCH POWER ANALYZER
+            </div>
+            <div style={{ fontSize: 18, fontWeight: 900 }}>⚖️ Team Balance &amp; Win Edge Lab</div>
+          </div>
+          <button type="button" className="il-btn" style={{ padding: 6 }} onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 8, marginBottom: 10 }}>
+          <input
+            className="il-input"
+            style={{ fontSize: 12, padding: "6px 8px" }}
+            value={teamAName}
+            onChange={(e) => setTeamAName(e.target.value)}
+          />
+          <input
+            className="il-input"
+            style={{ fontSize: 12, padding: "6px 8px" }}
+            value={teamBName}
+            onChange={(e) => setTeamBName(e.target.value)}
+          />
+        </div>
+
+        {/* Win Edge Bar */}
+        <div style={{ padding: 12, borderRadius: 14, background: "rgba(2,6,23,0.85)", border: "1px solid rgba(251,191,36,0.45)", marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontWeight: 900, marginBottom: 6 }}>
+            <span style={{ color: "#38bdf8" }}>
+              {teamAName}: {winProbA}% (OVR {strA.avgOvr})
+            </span>
+            <span style={{ color: "#fbbf24" }}>
+              {teamBName}: {winProbB}% (OVR {strB.avgOvr})
+            </span>
+          </div>
+          <div style={{ height: 12, borderRadius: 99, background: "#fbbf24", overflow: "hidden", display: "flex" }}>
+            <div style={{ width: winProbA + "%", background: "linear-gradient(90deg, #0284c7, #38bdf8)" }} />
+          </div>
+          <div className="il-grid-3" style={{ gap: 6, marginTop: 10, textAlign: "center", fontSize: 11 }}>
+            <div style={{ background: "rgba(15,29,66,0.7)", padding: 6, borderRadius: 8 }}>
+              <div style={{ fontSize: 9, color: "var(--muted)" }}>BATTING INDEX</div>
+              <strong>{strA.batRating} vs {strB.batRating}</strong>
+            </div>
+            <div style={{ background: "rgba(15,29,66,0.7)", padding: 6, borderRadius: 8 }}>
+              <div style={{ fontSize: 9, color: "var(--muted)" }}>BOWLING INDEX</div>
+              <strong>{strA.bowlRating} vs {strB.bowlRating}</strong>
+            </div>
+            <div style={{ background: "rgba(15,29,66,0.7)", padding: 6, borderRadius: 8 }}>
+              <div style={{ fontSize: 9, color: "var(--muted)" }}>TOTAL MVP</div>
+              <strong>{strA.mvpTotal} vs {strB.mvpTotal}</strong>
+            </div>
+          </div>
+        </div>
+
+        {/* Interactive Player Swap Chips */}
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+            <span style={{ fontSize: 10, fontWeight: 900, color: "#7dd3fc" }}>
+              TAP PLAYER TO SWITCH TEAM ({teamAPlayers.length} vs {teamBPlayers.length})
+            </span>
+            <button type="button" className="il-btn il-btn-purple" style={{ padding: "4px 8px", fontSize: 10 }} onClick={autoRebalance}>
+              <Shuffle size={11} /> Auto-Balance 50/50
+            </button>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 5, maxHeight: 150, overflowY: "auto" }}>
+            {players.map((pl) => {
+              const inA = teamAIds.includes(pl.id);
+              const inB = teamBIds.includes(pl.id);
+              return (
+                <button
+                  key={pl.id}
+                  type="button"
+                  className={"il-btn " + (inA ? "il-btn-primary" : inB ? "il-btn-gold" : "")}
+                  style={{ padding: "4px 8px", fontSize: 11 }}
+                  onClick={() => {
+                    if (inA) {
+                      setTeamAIds((prev) => prev.filter((id) => id !== pl.id));
+                      setTeamBIds((prev) => [...prev, pl.id]);
+                    } else if (inB) {
+                      setTeamBIds((prev) => prev.filter((id) => id !== pl.id));
+                    } else {
+                      setTeamAIds((prev) => [...prev, pl.id]);
+                    }
+                  }}
+                >
+                  {inA ? "A: " : inB ? "B: " : "+ "}
+                  {pl.name.split(" ")[0]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="il-grid-2" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="il-btn il-btn-gold"
+            onClick={() => {
+              if (typeof navigator !== "undefined" && navigator.clipboard) {
+                navigator.clipboard.writeText(previewText).catch(() => {});
+              }
+              setCopiedPreview(true);
+              window.setTimeout(() => setCopiedPreview(false), 1800);
+            }}
+          >
+            {copiedPreview ? <Check size={14} /> : <Copy size={14} />}
+            {copiedPreview ? "Copied Matchup!" : "Copy Matchup Card"}
+          </button>
+          <a
+            href={"https://wa.me/?text=" + encodeURIComponent(previewText)}
+            target="_blank"
+            rel="noreferrer"
+            className="il-btn il-btn-emerald"
+            style={{ textDecoration: "none" }}
+          >
+            <Share2 size={14} /> Share WhatsApp
+          </a>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const FACE_ID_STORAGE_PREFIX = "indore_legends_device_face_v2_";
+const BIO_CRED_STORAGE_PREFIX = "indore_legends_device_bio_v1_";
+
+type FaceEnrollmentPass = "primary" | "glasses";
+type FaceStepPrompt = "NO_GLASSES_CHECK" | "CENTER" | "LEFT" | "RIGHT" | "COMPLETE";
+
+interface StoredFaceProfileV2 {
+  version: 2;
+  primaryDescriptors: number[][];
+  glassesDescriptors: number[][];
+  updatedAt: number;
+}
+
+interface FaceApiRuntimeLike {
+  nets: {
+    tinyFaceDetector: { loadFromUri: (uri: string) => Promise<void> };
+    faceLandmark68Net: { loadFromUri: (uri: string) => Promise<void> };
+    faceRecognitionNet: { loadFromUri: (uri: string) => Promise<void> };
+    faceExpressionNet?: { loadFromUri: (uri: string) => Promise<void> };
+  };
+  TinyFaceDetectorOptions: new (opts?: { inputSize?: number; scoreThreshold?: number }) => unknown;
+  detectSingleFace: (
+    input: HTMLVideoElement | HTMLCanvasElement,
+    options?: unknown
+  ) => {
+    withFaceLandmarks: () => {
+      withFaceExpressions?: () => {
+        withFaceDescriptor: () => Promise<{ descriptor?: Float32Array; expressions?: Record<string, number> } | undefined>;
+      };
+      withFaceDescriptor: () => Promise<{ descriptor?: Float32Array } | undefined>;
+    };
+  };
+}
+
+let faceApiLoadPromise: Promise<FaceApiRuntimeLike | null> | null = null;
+let faceApiModelsReady = false;
+
+async function ensureFaceApiModelsLoaded(): Promise<{
+  api: FaceApiRuntimeLike | null;
+  errorReason?: string;
+}> {
+  if (typeof window === "undefined") {
+    return { api: null, errorReason: "Browser window unavailable." };
+  }
+  const existing = (window as unknown as { faceapi?: FaceApiRuntimeLike }).faceapi;
+  if (existing && faceApiModelsReady) {
+    return { api: existing };
+  }
+  if (!faceApiLoadPromise) {
+    faceApiLoadPromise = (async () => {
+      try {
+        // Dynamically import face-api.js if installed in bundle
+        const modName = "face-api.js";
+        const imported = (await import(/* @vite-ignore */ modName)) as unknown as {
+          default?: FaceApiRuntimeLike;
+        } & FaceApiRuntimeLike;
+        const api = imported?.default || imported;
+        if (!api || !api.nets?.tinyFaceDetector) {
+          return null;
+        }
+        (window as unknown as { faceapi?: FaceApiRuntimeLike }).faceapi = api;
+        const bases = ["/models", "./models"];
+        let loaded = false;
+        for (const base of bases) {
+          try {
+            await Promise.all([
+              api.nets.tinyFaceDetector.loadFromUri(base),
+              api.nets.faceLandmark68Net.loadFromUri(base),
+              api.nets.faceRecognitionNet.loadFromUri(base),
+              api.nets.faceExpressionNet ? api.nets.faceExpressionNet.loadFromUri(base) : Promise.resolve(),
+            ]);
+            loaded = true;
+            break;
+          } catch {
+            // Try next model path
+          }
+        }
+        if (!loaded) return null;
+        faceApiModelsReady = true;
+        return api;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  const api = await faceApiLoadPromise;
+  if (!api) {
+    return {
+      api: null,
+      errorReason: "face-api.js or /models weights not found — using guided multi-angle descriptor engine.",
+    };
+  }
+  return { api };
+}
+
+function loadFaceProfileV2(playerId?: string | null): StoredFaceProfileV2 | null {
+  if (!playerId || typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(FACE_ID_STORAGE_PREFIX + playerId);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredFaceProfileV2>;
+    const pList = Array.isArray(parsed.primaryDescriptors) ? parsed.primaryDescriptors : [];
+    const gList = Array.isArray(parsed.glassesDescriptors) ? parsed.glassesDescriptors : [];
+    if (pList.length === 0 && gList.length === 0) return null;
+    return {
+      version: 2,
+      primaryDescriptors: pList,
+      glassesDescriptors: gList,
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function hasDeviceFaceId(playerId?: string | null): boolean {
+  const prof = loadFaceProfileV2(playerId);
+  return Boolean(prof && (prof.primaryDescriptors.length > 0 || prof.glassesDescriptors.length > 0));
+}
+
+function hasDeviceGlassesFace(playerId?: string | null): boolean {
+  const prof = loadFaceProfileV2(playerId);
+  return Boolean(prof && prof.glassesDescriptors.length > 0);
+}
+
+function saveFaceDescriptorsV2(
+  playerId: string,
+  passType: FaceEnrollmentPass,
+  newVectors: number[][]
+): StoredFaceProfileV2 {
+  const existing = loadFaceProfileV2(playerId) || {
+    version: 2 as const,
+    primaryDescriptors: [],
+    glassesDescriptors: [],
+    updatedAt: Date.now(),
+  };
+  const nextProfile: StoredFaceProfileV2 =
+    passType === "glasses"
+      ? {
+          ...existing,
+          glassesDescriptors: [...existing.glassesDescriptors, ...newVectors].slice(-12),
+          updatedAt: Date.now(),
+        }
+      : {
+          ...existing,
+          primaryDescriptors: [...newVectors].slice(-12),
+          updatedAt: Date.now(),
+        };
+  try {
+    localStorage.setItem(FACE_ID_STORAGE_PREFIX + playerId, JSON.stringify(nextProfile));
+  } catch {
+    // Ignore storage errors
+  }
+  return nextProfile;
+}
+
+function euclideanDistanceVec(a: number[], b: number[]): number {
+  if (a.length !== b.length || a.length === 0) return 999;
+  let sumSq = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const diff = a[i] - b[i];
+    sumSq += diff * diff;
+  }
+  return Math.sqrt(sumSq);
+}
+
+function cosineSimilarityVec(a: number[], b: number[]): number {
+  if (a.length !== b.length || a.length === 0) return 0;
+  let dot = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    dot += a[i] * b[i];
+  }
+  return dot;
+}
+
+function normalizeVector(raw: number[]): number[] {
+  let sum = 0;
+  for (let i = 0; i < raw.length; i += 1) sum += raw[i];
+  const mean = sum / Math.max(1, raw.length);
+  let normSq = 0;
+  const centered = raw.map((v) => {
+    const d = v - mean;
+    normSq += d * d;
+    return d;
+  });
+  const denom = Math.sqrt(normSq) || 1;
+  return centered.map((d) => Number((d / denom).toFixed(4)));
+}
+
+function extractFallbackLandmarkDescriptor(video: HTMLVideoElement): {
+  descriptor: number[];
+  expressionLabel: string;
+} | null {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = 24;
+  canvas.height = 24;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const size = Math.min(video.videoWidth, video.videoHeight) * 0.62;
+  const sx = (video.videoWidth - size) / 2;
+  const sy = (video.videoHeight - size) / 2;
+  ctx.drawImage(video, sx, sy, size, size, 0, 0, 24, 24);
+  const data = ctx.getImageData(0, 0, 24, 24).data;
+
+  // Build structural feature vector using regional blocks + horizontal symmetry deltas
+  // (less sensitive to local expression/mouth changes than pure raw frame diffing)
+  const grid: number[] = [];
+  let upperLum = 0;
+  let lowerLum = 0;
+  for (let y = 0; y < 24; y += 1) {
+    for (let x = 0; x < 24; x += 1) {
+      const idx = (y * 24 + x) * 4;
+      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      grid.push(lum);
+      if (y < 12) upperLum += lum;
+      else lowerLum += lum;
+    }
+  }
+
+  const symFeatures: number[] = [];
+  for (let y = 0; y < 24; y += 2) {
+    for (let x = 0; x < 12; x += 1) {
+      const leftVal = grid[y * 24 + x];
+      const rightVal = grid[y * 24 + (23 - x)];
+      symFeatures.push((leftVal + rightVal) * 0.5);
+      symFeatures.push(Math.abs(leftVal - rightVal) * 0.45);
+    }
+  }
+
+  const ratioDiff = (lowerLum - upperLum) / 288;
+  const expressionLabel =
+    ratioDiff > 14 ? "Smiling / Open" : ratioDiff < -14 ? "Focused / Brows" : "Neutral";
+
+  return {
+    descriptor: normalizeVector(symFeatures.slice(0, 128)),
+    expressionLabel,
+  };
+}
+
+async function extractFaceSample(
+  video: HTMLVideoElement,
+  api: FaceApiRuntimeLike | null
+): Promise<{ descriptor: number[]; expressionLabel: string; is128Landmark: boolean } | null> {
+  if (api && video.readyState >= 2) {
+    try {
+      const detectorOpts = new api.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.45 });
+      const chain = api.detectSingleFace(video, detectorOpts).withFaceLandmarks();
+      const det = chain.withFaceExpressions
+        ? await chain.withFaceExpressions().withFaceDescriptor()
+        : await chain.withFaceDescriptor();
+      if (det && det.descriptor && det.descriptor.length > 0) {
+        let exprLabel = "Neutral";
+        const exprMap = (det as { expressions?: Record<string, number> }).expressions;
+        if (exprMap) {
+          let bestKey = "neutral";
+          let bestVal = 0;
+          Object.entries(exprMap).forEach(([k, v]) => {
+            if (typeof v === "number" && v > bestVal) {
+              bestVal = v;
+              bestKey = k;
+            }
+          });
+          exprLabel = bestKey.charAt(0).toUpperCase() + bestKey.slice(1);
+        }
+        return {
+          descriptor: Array.from(det.descriptor).map((n) => Number(n.toFixed(5))),
+          expressionLabel: exprLabel,
+          is128Landmark: true,
+        };
+      }
+    } catch {
+      // Fall back to structural descriptor below
+    }
+  }
+
+  const fb = extractFallbackLandmarkDescriptor(video);
+  if (!fb) return null;
+  return {
+    descriptor: fb.descriptor,
+    expressionLabel: fb.expressionLabel,
+    is128Landmark: false,
+  };
+}
+
+function matchAgainstStoredProfile(
+  liveVec: number[],
+  profile: StoredFaceProfileV2,
+  preferGlasses: boolean
+): { matched: boolean; scoreLabel: string } {
+  const orderedGroups = preferGlasses
+    ? [...profile.glassesDescriptors, ...profile.primaryDescriptors]
+    : [...profile.primaryDescriptors, ...profile.glassesDescriptors];
+
+  if (orderedGroups.length === 0) {
+    return { matched: false, scoreLabel: "No face profile enrolled" };
+  }
+
+  let bestSim = -1;
+  let bestEuclid = 999;
+
+  for (const ref of orderedGroups) {
+    if (ref.length === liveVec.length && liveVec.length === 128) {
+      const d = euclideanDistanceVec(ref, liveVec);
+      if (d < bestEuclid) bestEuclid = d;
+      const sim = Math.max(0, 1 - d / 1.15);
+      if (sim > bestSim) bestSim = sim;
+    } else {
+      const cos = cosineSimilarityVec(ref, liveVec);
+      if (cos > bestSim) bestSim = cos;
+    }
+  }
+
+  // Expression-tolerant thresholds (allows smiles, frowns, glasses & side turns while blocking strangers)
+  const isMatched =
+    bestEuclid < 999 ? bestEuclid <= 0.62 || bestSim >= 0.46 : bestSim >= 0.36;
+
+  return {
+    matched: isMatched,
+    scoreLabel:
+      bestEuclid < 999
+        ? `Match ${Math.round(Math.max(0, Math.min(1, bestSim)) * 100)}% (d=${bestEuclid.toFixed(2)})`
+        : `Angle Match ${Math.round(Math.max(0, Math.min(1, bestSim)) * 100)}%`,
+  };
+}
+
+function hasDeviceBiometric(playerId?: string | null): boolean {
+  if (!playerId || typeof window === "undefined") return false;
+  try {
+    return Boolean(localStorage.getItem(BIO_CRED_STORAGE_PREFIX + playerId));
+  } catch {
+    return false;
+  }
+}
+
+function bufToB64Url(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  let out = btoa(bin).split("+").join("-").split("/").join("_");
+  while (out.endsWith("=")) out = out.slice(0, -1);
+  return out;
+}
+
+function b64UrlToBuf(b64url: string): ArrayBuffer {
+  const b64 = b64url.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+  const bin = atob(b64 + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+async function registerDeviceBiometric(playerId: string, playerName: string): Promise<boolean> {
+  if (typeof window === "undefined" || !window.PublicKeyCredential || !navigator.credentials?.create) {
+    return false;
+  }
+  try {
+    const challenge = new Uint8Array(32);
+    crypto.getRandomValues(challenge);
+    const userId = new TextEncoder().encode(playerId);
+    const cred = (await navigator.credentials.create({
+      publicKey: {
+        challenge,
+        rp: { name: "Indore Legends Portal", id: window.location.hostname },
+        user: { id: userId, name: playerId, displayName: playerName },
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 },
+          { type: "public-key", alg: -257 },
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: "platform",
+          userVerification: "required",
+        },
+        timeout: 45000,
+      },
+    })) as PublicKeyCredential | null;
+    if (!cred) return false;
+    localStorage.setItem(BIO_CRED_STORAGE_PREFIX + playerId, bufToB64Url(cred.rawId));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyDeviceBiometric(playerId: string): Promise<boolean> {
+  if (typeof window === "undefined" || !window.PublicKeyCredential || !navigator.credentials?.get) {
+    return false;
+  }
+  try {
+    const savedId = localStorage.getItem(BIO_CRED_STORAGE_PREFIX + playerId);
+    if (!savedId) return false;
+    const challenge = new Uint8Array(32);
+    crypto.getRandomValues(challenge);
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge,
+        rpId: window.location.hostname,
+        allowCredentials: [{ id: b64UrlToBuf(savedId), type: "public-key" }],
+        userVerification: "required",
+        timeout: 45000,
+      },
+    });
+    return Boolean(assertion);
+  } catch {
+    return false;
+  }
+}
+
+function AdminFaceIdModal({
+  mode,
+  enrollmentPass = "primary",
+  playerId,
+  playerName,
+  actionTitle,
+  onSuccess,
+  onFallbackPasscode,
+  onClose,
+}: {
+  mode: "register" | "verify";
+  enrollmentPass?: FaceEnrollmentPass;
+  playerId: string;
+  playerName: string;
+  actionTitle: string;
+  onSuccess: () => void;
+  onFallbackPasscode?: () => void;
+  onClose: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const [status, setStatus] = useState<"starting" | "scanning" | "success" | "fail" | "error">("starting");
+  const [progress, setProgress] = useState<number>(0);
+  const [stepPrompt, setStepPrompt] = useState<FaceStepPrompt>(
+    mode === "register" && enrollmentPass === "primary" ? "NO_GLASSES_CHECK" : "CENTER"
+  );
+  const [detectedExpr, setDetectedExpr] = useState<string>("Neutral");
+  const [statusText, setStatusText] = useState<string>(
+    mode === "register"
+      ? enrollmentPass === "glasses"
+        ? "Samsung Glasses Pass: Ready to scan with glasses..."
+        : "Samsung Face Setup: Remove glasses first, then align face..."
+      : "Samsung Face Scan: Looking for your face (any expression)..."
+  );
+
+  useEffect(() => {
+    let active = true;
+    let scanTimer: number | null = null;
+
+    const stopCam = () => {
+      if (scanTimer !== null) window.clearInterval(scanTimer);
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+    };
+
+    const startCamera = async () => {
+      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+        setStatus("error");
+        setStatusText("Camera not available on this browser.");
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 640 } },
+          audio: false,
+        });
+        if (!active) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+
+        const { api } = await ensureFaceApiModelsLoaded();
+        if (!active) return;
+
+        setStatus("scanning");
+
+        if (mode === "register") {
+          // Guided multi-angle Samsung-style enrollment (takes ~4.5s across Center, Left, Right)
+          let tick = 0;
+          const totalTicks = 15;
+          const capturedVectors: number[][] = [];
+
+          if (enrollmentPass === "primary") {
+            setStepPrompt("NO_GLASSES_CHECK");
+            setStatusText("Tip: Remove glasses & keep a natural look — starting Center scan...");
+          } else {
+            setStepPrompt("CENTER");
+            setStatusText("Glasses Profile: Look straight into the camera...");
+          }
+
+          scanTimer = window.setInterval(() => {
+            void (async () => {
+              if (!active || !videoRef.current) return;
+              tick += 1;
+              const pct = Math.min(100, Math.round((tick / totalTicks) * 100));
+              setProgress(pct);
+
+              if (tick <= 5) {
+                setStepPrompt("CENTER");
+                setStatusText(
+                  enrollmentPass === "glasses"
+                    ? "Step 1/3 (With Glasses): Look straight ahead..."
+                    : "Step 1/3 (No Glasses): Look straight ahead..."
+                );
+              } else if (tick <= 10) {
+                setStepPrompt("LEFT");
+                setStatusText("Step 2/3: Slowly turn your face slightly LEFT...");
+              } else {
+                setStepPrompt("RIGHT");
+                setStatusText("Step 3/3: Now slowly turn your face slightly RIGHT...");
+              }
+
+              const sample = await extractFaceSample(videoRef.current, api);
+              if (sample) {
+                capturedVectors.push(sample.descriptor);
+                setDetectedExpr(sample.expressionLabel);
+              }
+
+              if (tick >= totalTicks) {
+                if (scanTimer !== null) window.clearInterval(scanTimer);
+                if (!active) return;
+                if (capturedVectors.length < 2) {
+                  setStatus("fail");
+                  setStatusText("Face not captured clearly — improve lighting & try again.");
+                  return;
+                }
+                saveFaceDescriptorsV2(playerId, enrollmentPass, capturedVectors);
+                setStepPrompt("COMPLETE");
+                setProgress(100);
+                setStatus("success");
+                setStatusText(
+                  enrollmentPass === "glasses"
+                    ? "Glasses Face Profile Saved on This Device!"
+                    : "Primary Face ID (Multi-Angle) Saved on This Device!"
+                );
+                playStadiumSfx("bid");
+                window.setTimeout(() => {
+                  stopCam();
+                  onSuccess();
+                }, 950);
+              }
+            })();
+          }, 300);
+        } else {
+          // Verify mode: scans across multiple frames so expressions, smiles & slight head angles match smoothly
+          let tick = 0;
+          const maxVerifyTicks = 12;
+          const profile = loadFaceProfileV2(playerId);
+
+          if (!profile) {
+            setStatus("fail");
+            setStatusText("No face enrolled on this device yet.");
+            return;
+          }
+
+          setStepPrompt("CENTER");
+          setStatusText("Scanning face & expression — hold steady or turn slightly...");
+
+          scanTimer = window.setInterval(() => {
+            void (async () => {
+              if (!active || !videoRef.current) return;
+              tick += 1;
+              setProgress(Math.min(100, Math.round((tick / maxVerifyTicks) * 100)));
+
+              if (tick === 6) {
+                setStepPrompt("LEFT");
+                setStatusText("Checking angle & expression...");
+              } else if (tick === 9) {
+                setStepPrompt("RIGHT");
+              }
+
+              const sample = await extractFaceSample(videoRef.current, api);
+              if (sample) {
+                setDetectedExpr(sample.expressionLabel);
+                const res = matchAgainstStoredProfile(
+                  sample.descriptor,
+                  profile,
+                  hasDeviceGlassesFace(playerId)
+                );
+                if (res.matched) {
+                  if (scanTimer !== null) window.clearInterval(scanTimer);
+                  if (!active) return;
+                  setStepPrompt("COMPLETE");
+                  setProgress(100);
+                  setStatus("success");
+                  setStatusText(`Face ID Verified (${sample.expressionLabel} • ${res.scoreLabel})`);
+                  playStadiumSfx("bid");
+                  window.setTimeout(() => {
+                    stopCam();
+                    onSuccess();
+                  }, 750);
+                  return;
+                }
+              }
+
+              if (tick >= maxVerifyTicks) {
+                if (scanTimer !== null) window.clearInterval(scanTimer);
+                if (!active) return;
+                setStatus("fail");
+                setStatusText("Face / expression not matched — try again or use Passcode.");
+                playStadiumSfx("unsold");
+              }
+            })();
+          }, 260);
+        }
+      } catch {
+        if (!active) return;
+        setStatus("error");
+        setStatusText("Camera permission denied or unavailable.");
+      }
+    };
+
+    void startCamera();
+    return () => {
+      active = false;
+      stopCam();
+    };
+  }, [mode, enrollmentPass, playerId]);
+
+  const ringColor =
+    status === "success"
+      ? "#34d399"
+      : status === "fail" || status === "error"
+      ? "#fb7185"
+      : "#38bdf8";
+  const dashOffset = 565 - (565 * progress) / 100;
+
+  const angleBadgeLabel =
+    stepPrompt === "LEFT"
+      ? "◀ TURN SLIGHTLY LEFT"
+      : stepPrompt === "RIGHT"
+      ? "TURN SLIGHTLY RIGHT ▶"
+      : stepPrompt === "NO_GLASSES_CHECK"
+      ? "👓 NO GLASSES • CENTER"
+      : stepPrompt === "COMPLETE"
+      ? "✓ CAPTURED"
+      : "◎ LOOK STRAIGHT";
+
+  return (
+    <div className="il-modal-backdrop" onClick={onClose}>
+      <div
+        className={"il-modal " + (status === "fail" ? "il-celeb-card shake" : "")}
+        style={{
+          maxWidth: 390,
+          textAlign: "center",
+          background: "linear-gradient(180deg, rgba(10,18,40,0.98), rgba(3,7,20,0.99))",
+          borderColor: ringColor,
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+          <span style={{ fontSize: 11, fontWeight: 900, color: ringColor, letterSpacing: "0.08em" }}>
+            {mode === "register"
+              ? enrollmentPass === "glasses"
+                ? "SAMSUNG FACE • WITH GLASSES"
+                : "SAMSUNG FACE • MULTI-ANGLE ENROLL"
+              : "SAMSUNG FACE ID • EXPRESSION & ANGLE"}
+          </span>
+          <button type="button" className="il-btn" style={{ padding: 5 }} onClick={onClose}>
+            <X size={14} />
+          </button>
+        </div>
+
+        <div style={{ fontSize: 12, color: "#cbd5e1", fontWeight: 700, marginBottom: 8 }}>
+          {actionTitle} • <span style={{ color: "#fde68a" }}>{playerName.split(" ")[0]}</span>
+        </div>
+
+        <div style={{ display: "flex", justifyContent: "center", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+          <span className="il-pill" style={{ background: "rgba(56,189,248,0.18)", color: "#7dd3fc", fontSize: 10 }}>
+            {angleBadgeLabel}
+          </span>
+          <span className="il-pill" style={{ background: "rgba(167,139,250,0.2)", color: "#ddd6fe", fontSize: 10 }}>
+            Expr: {detectedExpr}
+          </span>
+        </div>
+
+        {/* Apple / Samsung Hybrid Ring Scanner */}
+        <div style={{ position: "relative", width: 204, height: 204, margin: "0 auto 14px auto" }}>
+          <svg
+            width="204"
+            height="204"
+            viewBox="0 0 204 204"
+            style={{ position: "absolute", inset: 0, zIndex: 3, transform: "rotate(-90deg)" }}
+          >
+            <circle cx="102" cy="102" r="92" fill="none" stroke="rgba(148,163,184,0.2)" strokeWidth="6" />
+            <circle
+              cx="102"
+              cy="102"
+              r="92"
+              fill="none"
+              stroke={ringColor}
+              strokeWidth="7"
+              strokeLinecap="round"
+              strokeDasharray="578"
+              strokeDashoffset={status === "success" ? 0 : 578 - (578 * progress) / 100}
+              style={{ transition: "stroke-dashoffset 0.24s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.25s ease" }}
+            />
+          </svg>
+
+          <div
+            style={{
+              position: "absolute",
+              inset: 10,
+              borderRadius: "50%",
+              overflow: "hidden",
+              background: "#020617",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              style={{
+                width: "100%",
+                height: "100%",
+                objectFit: "cover",
+                transform: "scaleX(-1)",
+                opacity: status === "success" ? 0.35 : 0.94,
+                transition: "opacity 0.25s ease",
+              }}
+            />
+            {status === "success" && (
+              <div
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  background: "rgba(16,185,129,0.24)",
+                }}
+              >
+                <Check size={64} color="#34d399" strokeWidth={3} />
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div style={{ fontSize: 12, fontWeight: 800, color: ringColor, marginBottom: 12, lineHeight: 1.4 }}>
+          {statusText}
+        </div>
+
+        <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
+          {(status === "fail" || status === "error") && onFallbackPasscode && (
+            <button type="button" className="il-btn il-btn-gold" onClick={onFallbackPasscode}>
+              <Lock size={14} /> Use Passcode Instead
+            </button>
+          )}
+          {mode === "verify" && status === "scanning" && onFallbackPasscode && (
+            <button type="button" className="il-btn" style={{ fontSize: 11, padding: "6px 10px" }} onClick={onFallbackPasscode}>
+              Use Passcode
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 class AppErrorBoundary extends React.Component<
   { children: React.ReactNode },
   { hasError: boolean; errorMessage: string }
@@ -7923,6 +11443,10 @@ function AppInner() {
   const [loginPassword, setLoginPassword] = useState<string>("");
   const [showLoginPass, setShowLoginPass] = useState<boolean>(false);
   const [loginError, setLoginError] = useState<string>("");
+  const [loginLogoTapCount, setLoginLogoTapCount] = useState<number>(0);
+  const [forceLoginPasswordField, setForceLoginPasswordField] = useState<boolean>(false);
+  const [loginFaceScanOpen, setLoginFaceScanOpen] = useState<boolean>(false);
+  const [deviceBioRegistered, setDeviceBioRegistered] = useState<boolean>(false);
 
   const [showDuePopup, setShowDuePopup] = useState<boolean>(false);
   const [newNormalPass, setNewNormalPass] = useState<string>("");
@@ -7931,6 +11455,11 @@ function AppInner() {
   const [pinModalTitle, setPinModalTitle] = useState<string>("");
   const [pinInput, setPinInput] = useState<string>("");
   const [pinError, setPinError] = useState<string>("");
+  const [faceIdModalMode, setFaceIdModalMode] = useState<"register" | "verify" | null>(null);
+  const [faceEnrollPass, setFaceEnrollPass] = useState<FaceEnrollmentPass>("primary");
+  const [faceIdActionTitle, setFaceIdActionTitle] = useState<string>("");
+  const [deviceFaceRegistered, setDeviceFaceRegistered] = useState<boolean>(false);
+  const [deviceGlassesRegistered, setDeviceGlassesRegistered] = useState<boolean>(false);
   const pendingAdminActionRef = useRef<(() => void) | null>(null);
 
   const [showGmLoginModal, setShowGmLoginModal] = useState<boolean>(false);
@@ -7997,6 +11526,22 @@ function AppInner() {
   const [previewMaintenance, setPreviewMaintenance] = useState<boolean>(false);
   const [showTurfUtilsModal, setShowTurfUtilsModal] = useState<boolean>(false);
   const [showSmartTvMode, setShowSmartTvMode] = useState<boolean>(false);
+  const [showFieldPlannerModal, setShowFieldPlannerModal] = useState<boolean>(false);
+  const [showProAnalyticsModal, setShowProAnalyticsModal] = useState<boolean>(false);
+  const [showVoiceStudioModal, setShowVoiceStudioModal] = useState<boolean>(false);
+  const [showFastMatchModal, setShowFastMatchModal] = useState<boolean>(false);
+  const [showPracticeKitModal, setShowPracticeKitModal] = useState<boolean>(false);
+  const [showTournamentBracketModal, setShowTournamentBracketModal] = useState<boolean>(false);
+  const [showCareerDossierModal, setShowCareerDossierModal] = useState<boolean>(false);
+  const [showRsvpLineupModal, setShowRsvpLineupModal] = useState<boolean>(false);
+  const [showAuctionPlannerModal, setShowAuctionPlannerModal] = useState<boolean>(false);
+  const [showFinanceIntelModal, setShowFinanceIntelModal] = useState<boolean>(false);
+  const [showPitchMapModal, setShowPitchMapModal] = useState<boolean>(false);
+  const [showHighlightsVaultModal, setShowHighlightsVaultModal] = useState<boolean>(false);
+  const [showKitRoadmapModal, setShowKitRoadmapModal] = useState<boolean>(false);
+  const [showTeamBalanceModal, setShowTeamBalanceModal] = useState<boolean>(false);
+  const [autoAnnounceBalls, setAutoAnnounceBalls] = useState<boolean>(false);
+  const [voiceTranscriptHistory, setVoiceTranscriptHistory] = useState<{ id: string; text: string; time: string }[]>([]);
   const [showCommentaryDrawer, setShowCommentaryDrawer] = useState<boolean>(false);
   const [chatFilterMode, setChatFilterMode] = useState<"all" | "mentions" | "scores">("all");
   const [leaderRoleFilter, setLeaderRoleFilter] = useState<string>("ALL");
@@ -8083,6 +11628,21 @@ function AppInner() {
   // LegendBot
   const [voiceOutput, setVoiceOutput] = useState<boolean>(false);
   const [isListening, setIsListening] = useState<boolean>(false);
+  const [handsFreeMode, setHandsFreeMode] = useState<boolean>(false);
+  const [handsFreeStatus, setHandsFreeStatus] = useState<string>("Hands-Free Ready");
+  const [wakeWordArmed, setWakeWordArmed] = useState<boolean>(false);
+  const [voiceBidCommand, setVoiceBidCommand] = useState<{
+    id: string;
+    amount: number;
+    playerId: string;
+  } | null>(null);
+  const [voiceChatCommand, setVoiceChatCommand] = useState<{
+    id: string;
+    text: string;
+  } | null>(null);
+  const [auctionSoldRecords, setAuctionSoldRecords] = useState<AuctionSoldRecord[]>([]);
+  const handsFreeRef = useRef<boolean>(false);
+  const handsFreeRecRef = useRef<SpeechRecognitionLike | null>(null);
   const [aiInput, setAiInput] = useState<string>("");
   const [aiLoading, setAiLoading] = useState<boolean>(false);
   const [aiMessages, setAiMessages] = useState<BotMessage[]>([
@@ -9685,9 +13245,34 @@ function AppInner() {
     }
   };
 
+  useEffect(() => {
+    setDeviceFaceRegistered(hasDeviceFaceId(authPlayer?.id));
+    setDeviceGlassesRegistered(hasDeviceGlassesFace(authPlayer?.id));
+    setDeviceBioRegistered(hasDeviceBiometric(authPlayer?.id));
+  }, [authPlayer?.id]);
+
   const requireAdminPin = (title: string, action: () => void) => {
     if (!isAdmin) return;
     pendingAdminActionRef.current = action;
+    if (authPlayer && hasDeviceFaceId(authPlayer.id)) {
+      setFaceIdActionTitle(title);
+      setFaceIdModalMode("verify");
+      return;
+    }
+    if (authPlayer && hasDeviceBiometric(authPlayer.id)) {
+      void verifyDeviceBiometric(authPlayer.id).then((ok) => {
+        if (ok) {
+          const fn = pendingAdminActionRef.current;
+          pendingAdminActionRef.current = null;
+          if (fn) fn();
+        } else {
+          setPinModalTitle(title);
+          setPinInput("");
+          setPinError("Fingerprint failed — enter Admin PIN.");
+        }
+      });
+      return;
+    }
     setPinModalTitle(title);
     setPinInput("");
     setPinError("");
@@ -10168,6 +13753,7 @@ function AppInner() {
         sch.teamBViceCaptain +
         ")",
       turfRules: sch.turfRules || { ...DEFAULT_TURF_RULES },
+      isTestMatch: Boolean(sch.isTestMatch),
       bonusOverActive: false,
       fow: [],
       firstInningsFow: [],
@@ -11044,6 +14630,98 @@ function AppInner() {
     setUmpireBanner("Last ball undone.");
   };
 
+  const startAdminSandboxTestMatch = (keepExistingTeams = true, oversCount = 5) => {
+    if (!isAdmin) return;
+    const sch = ws.scheduledMatch;
+    const useExisting =
+      keepExistingTeams &&
+      sch &&
+      sch.teamAIds.length >= 2 &&
+      sch.teamBIds.length >= 2;
+
+    const pool = ws.players.slice(0, Math.min(8, ws.players.length));
+    const half = Math.max(2, Math.floor(pool.length / 2));
+    const teamAName = useExisting ? sch!.teamAName : "Test Legends XI";
+    const teamBName = useExisting ? sch!.teamBName : "Test Challengers XI";
+    const teamAIds = useExisting ? sch!.teamAIds : pool.slice(0, half).map((p) => p.id);
+    const teamBIds = useExisting ? sch!.teamBIds : pool.slice(half, half * 2).map((p) => p.id);
+
+    const teamAPlayers = teamAIds
+      .map((id) => ws.players.find((p) => p.id === id)?.name || "")
+      .filter(Boolean);
+    const teamBPlayers = teamBIds
+      .map((id) => ws.players.find((p) => p.id === id)?.name || "")
+      .filter(Boolean);
+
+    const initBatters: Record<string, InningsBatterStat> = {};
+    teamAPlayers.forEach((name) => {
+      initBatters[name] = {
+        name,
+        runs: 0,
+        balls: 0,
+        fours: 0,
+        sixes: 0,
+        out: false,
+        dismissal: "",
+        retiredHurt: false,
+      };
+    });
+    const initBowlers: Record<string, InningsBowlerStat> = {};
+    teamBPlayers.forEach((name) => {
+      initBowlers[name] = { name, balls: 0, runs: 0, wickets: 0 };
+    });
+
+    const testLive: LiveMatch = {
+      id: uid("testlive"),
+      title: "🧪 ADMIN TEST MATCH (SANDBOX)",
+      totalOvers: oversCount,
+      innings: 1,
+      isSuperOver: false,
+      battingTeam: teamAName,
+      bowlingTeam: teamBName,
+      battingPlayers: teamAPlayers,
+      bowlingPlayers: teamBPlayers,
+      teamAName,
+      teamBName,
+      teamAPlayers,
+      teamBPlayers,
+      firstInningsScore: null,
+      firstInningsWickets: null,
+      runs: 0,
+      wickets: 0,
+      balls: 0,
+      target: null,
+      striker: teamAPlayers[0] || "Batter 1",
+      nonStriker: teamAPlayers[1] || "Batter 2",
+      bowler: teamBPlayers[0] || "Bowler 1",
+      freeHitActive: false,
+      isCompleted: false,
+      isTied: false,
+      resultText: "",
+      batters: initBatters,
+      bowlers: initBowlers,
+      history: [],
+      tossInfo: "Sandbox Test Match • Zero impact on career stats or teams",
+      captainsInfo: teamAName + " vs " + teamBName,
+      turfRules: { ...DEFAULT_TURF_RULES },
+      bonusOverActive: false,
+      fow: [],
+      firstInningsFow: [],
+      partnerships: [],
+      firstInningsPartnerships: [],
+      isTestMatch: true,
+    };
+
+    updateWorkspace((prevWs) => ({
+      ...prevWs,
+      liveMatch: testLive,
+    }));
+    setShowFullScorecard(true);
+    setTab("match");
+    setUmpireBanner("🧪 Test Match Started! Teams & stats will NOT change.");
+    speakHandsFree("Admin Test Match started. Scorecard is live and team stats will not change.");
+  };
+
   const archiveLiveMatch = () => {
     const m = ws.liveMatch;
     if (!m) return;
@@ -11246,6 +14924,13 @@ function AppInner() {
         }
       }
 
+      if (m.isTestMatch) {
+        return {
+          ...prevWs,
+          liveMatch: null,
+          scheduledMatch: null,
+        };
+      }
       return {
         ...prevWs,
         players: applyAutoBadges(updatedPlayers),
@@ -11259,7 +14944,7 @@ function AppInner() {
       };
     });
     setShowNextBowlerModal(false);
-    setUmpireBanner("Match archived and MVP points updated!");
+    setUmpireBanner(m.isTestMatch ? "Test Match finished — Team stats & records kept unchanged!" : "Match archived and MVP points updated!");
   };
 
   const toggleVoiceInput = () => {
@@ -11308,6 +14993,560 @@ function AppInner() {
     }
   };
 
+  const handsFreeRestartTimerRef = useRef<number | null>(null);
+  const handsFreeActiveRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const handsFreeSpeakingRef = useRef<boolean>(false);
+
+  const speakHandsFree = (msg: string) => {
+    setVoiceOutput(true);
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    try {
+      handsFreeSpeakingRef.current = true;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(msg);
+      const voices = window.speechSynthesis.getVoices();
+      const indianVoice =
+        voices.find((v) => v.lang.toLowerCase().includes("en-in")) ||
+        voices.find((v) => v.lang.toLowerCase().includes("en-gb")) ||
+        voices[0];
+      if (indianVoice) u.voice = indianVoice;
+      u.lang = "en-IN";
+      u.rate = 1.08;
+      u.pitch = 1.04;
+      u.onend = () => {
+        handsFreeSpeakingRef.current = false;
+      };
+      u.onerror = () => {
+        handsFreeSpeakingRef.current = false;
+      };
+      window.speechSynthesis.speak(u);
+    } catch {
+      handsFreeSpeakingRef.current = false;
+    }
+  };
+
+  const handleHandsFreeSpoken = (rawSpoken: string) => {
+    const spoken = rawSpoken.trim();
+    if (!spoken) return;
+    const low = spoken
+      .toLowerCase()
+      .replace(/legemds|legends bot|legend bot|hey legends|hi legends/g, "legends bot")
+      .replace(/\bgrunt\b/g, "granth");
+    setHandsFreeStatus(`Heard: "${spoken}"`);
+    setVoiceTranscriptHistory((prev) => [{ id: uid("vlog"), text: spoken, time: nowTime() }, ...prev.slice(0, 19)]);
+
+    // 1. Stop Hands-Free
+    if (
+      low.includes("stop hands free") ||
+      low.includes("hands free off") ||
+      low.includes("stop listening") ||
+      low.includes("band karo")
+    ) {
+      handsFreeRef.current = false;
+      if (handsFreeRestartTimerRef.current !== null) {
+        window.clearTimeout(handsFreeRestartTimerRef.current);
+        handsFreeRestartTimerRef.current = null;
+      }
+      setHandsFreeMode(false);
+      setWakeWordArmed(false);
+      setHandsFreeStatus("Hands-Free Off");
+      try {
+        handsFreeActiveRecRef.current?.stop();
+      } catch {}
+      speakHandsFree("Hands-free mode turned off.");
+      return;
+    }
+
+    let cmd = low
+      .replace(/\b(hey|hi|ok|okay)\s+legends\s*bot\b/g, "")
+      .replace(/\blegends\s*bot\b/g, "")
+      .trim();
+    if (!cmd) {
+      setWakeWordArmed(true);
+      setHandsFreeStatus("Legends Bot armed — say a command");
+      speakHandsFree("Yes, I am listening. Say open scorecard, score four, open chat and type hi all, or ask how much Granth sold.");
+      return;
+    }
+
+    // 2. Hands-Free Scorecard & Live Ball Scoring Commands
+    if (
+      cmd.includes("hide scorecard") ||
+      cmd.includes("close scorecard")
+    ) {
+      setTab("match");
+      setShowFullScorecard(false);
+      setHandsFreeStatus("Scorecard Hidden");
+      speakHandsFree("Closed full scorecard.");
+      return;
+    }
+    if (
+      cmd.includes("open scorecard") ||
+      cmd.includes("show scorecard") ||
+      cmd.includes("full scorecard") ||
+      cmd.includes("batting card") ||
+      cmd.includes("bowling card")
+    ) {
+      setTab("match");
+      setShowFullScorecard(true);
+      if (ws.liveMatch) {
+        const curLm = ws.liveMatch;
+        const stStat = curLm.batters[curLm.striker];
+        const bwStat = curLm.bowlers[curLm.bowler];
+        const summaryTxt = `Full scorecard opened. ${curLm.battingTeam} ${curLm.runs} for ${curLm.wickets} in ${formatOvers(curLm.balls)} overs. Striker ${curLm.striker} on ${stStat?.runs ?? 0} off ${stStat?.balls ?? 0} balls. Bowler ${curLm.bowler} ${bwStat?.wickets ?? 0} for ${bwStat?.runs ?? 0}.`;
+        setHandsFreeStatus(summaryTxt);
+        speakHandsFree(summaryTxt);
+      } else {
+        setHandsFreeStatus("Scorecard Opened");
+        speakHandsFree("Opened match scorecard.");
+      }
+      return;
+    }
+    if (cmd.includes("read scorecard") || cmd.includes("read score") || cmd.includes("score update")) {
+      if (ws.liveMatch) {
+        const curLm = ws.liveMatch;
+        const stStat = curLm.batters[curLm.striker];
+        const nstStat = curLm.batters[curLm.nonStriker];
+        const bwStat = curLm.bowlers[curLm.bowler];
+        const txt = `${curLm.battingTeam} ${curLm.runs} for ${curLm.wickets} in ${formatOvers(curLm.balls)} overs. ${curLm.striker} ${stStat?.runs ?? 0} not out, ${curLm.nonStriker} ${nstStat?.runs ?? 0} not out. Bowler ${curLm.bowler} ${bwStat?.wickets ?? 0} wickets for ${bwStat?.runs ?? 0} runs.`;
+        setHandsFreeStatus(txt);
+        speakHandsFree(txt);
+      } else {
+        setHandsFreeStatus("No live match active");
+        speakHandsFree("There is no live match right now.");
+      }
+      return;
+    }
+
+    // Hands-Free Live Scoring (when a match is active and user is admin)
+    if (ws.liveMatch && !ws.liveMatch.isCompleted && isAdmin) {
+      if (cmd === "dot" || cmd === "dot ball" || cmd === "zero" || cmd === "score zero" || cmd === "0") {
+        setTab("match");
+        recordLiveBall(0);
+        setHandsFreeStatus("Scored: Dot Ball (0)");
+        speakHandsFree("Dot ball.");
+        return;
+      }
+      if (cmd === "single" || cmd === "one" || cmd === "score one" || cmd === "1 run" || cmd === "1") {
+        setTab("match");
+        recordLiveBall(1);
+        setHandsFreeStatus("Scored: 1 Run");
+        speakHandsFree("One run.");
+        return;
+      }
+      if (cmd === "two" || cmd === "double" || cmd === "score two" || cmd === "2 runs" || cmd === "2") {
+        setTab("match");
+        recordLiveBall(2);
+        setHandsFreeStatus("Scored: 2 Runs");
+        speakHandsFree("Two runs.");
+        return;
+      }
+      if (cmd === "three" || cmd === "score three" || cmd === "3 runs" || cmd === "3") {
+        setTab("match");
+        recordLiveBall(3);
+        setHandsFreeStatus("Scored: 3 Runs");
+        speakHandsFree("Three runs.");
+        return;
+      }
+      if (cmd === "four" || cmd === "boundary" || cmd === "score four" || cmd === "4 runs" || cmd === "4") {
+        setTab("match");
+        recordLiveBall(4);
+        setHandsFreeStatus("Scored: FOUR (4)");
+        speakHandsFree("Four runs!");
+        return;
+      }
+      if (cmd === "six" || cmd === "maximum" || cmd === "score six" || cmd === "6 runs" || cmd === "6") {
+        setTab("match");
+        recordLiveBall(6);
+        setHandsFreeStatus("Scored: SIX (6)");
+        speakHandsFree("Six runs!");
+        return;
+      }
+      if (cmd === "wide" || cmd === "wide ball") {
+        setTab("match");
+        recordLiveBall(0, { isWide: true });
+        setHandsFreeStatus("Scored: Wide (+1)");
+        speakHandsFree("Wide ball.");
+        return;
+      }
+      if (cmd === "no ball" || cmd === "noball") {
+        setTab("match");
+        recordLiveBall(0, { isNoBall: true });
+        setHandsFreeStatus("Scored: No Ball (Free Hit)");
+        speakHandsFree("No ball! Free hit next.");
+        return;
+      }
+      if (cmd === "wicket" || cmd === "out" || cmd === "bowled" || cmd === "caught") {
+        setTab("match");
+        recordLiveBall(0, { isWicket: true });
+        setHandsFreeStatus("Scored: WICKET!");
+        speakHandsFree("Wicket!");
+        return;
+      }
+      if (cmd.includes("undo ball") || cmd === "undo last ball") {
+        setTab("match");
+        undoLastBall();
+        setHandsFreeStatus("Undid Last Ball");
+        speakHandsFree("Last ball undone.");
+        return;
+      }
+    }
+
+    // 3. Chat Box Open & Type / Send ("open chat box and type hi all", "type hi all", etc.)
+    const chatTypeMatch =
+      cmd.match(/(?:open\s+chat(?:\s+box)?\s*(?:and\s*)?)?(?:type|send|write|message)\s+(.+)/) ||
+      cmd.match(/(?:in\s+chat|chat\s+box)\s+(?:type|send|say)\s+(.+)/);
+
+    if (chatTypeMatch && chatTypeMatch[1]) {
+      const msgToType = chatTypeMatch[1].trim().replace(/[.?!]+$/, "");
+      if (msgToType) {
+        const formatted = msgToType.charAt(0).toUpperCase() + msgToType.slice(1);
+        setTab("chat");
+        setChatText(formatted);
+        setVoiceChatCommand({ id: uid("vchat"), text: formatted });
+        setHandsFreeStatus(`Chat: "${formatted}"`);
+        speakHandsFree(`Opened chat and typed ${formatted}`);
+        return;
+      }
+    }
+
+    if (cmd.includes("open chat") || cmd.includes("chat box") || cmd.includes("locker")) {
+      setTab("chat");
+      setHandsFreeStatus("Opened Locker Chat");
+      speakHandsFree("Opened chat box.");
+      return;
+    }
+
+    // 4. Sold Price / Auction Queries ("how much granth sold", "how much has been sold to me", etc.)
+    const soldReply = buildSoldPriceAnswer(cmd);
+    if (soldReply) {
+      setTab("ai");
+      setAiMessages((prev) => [
+        ...prev,
+        { id: uid("u"), role: "user", text: spoken, timestamp: nowTime() },
+        { id: uid("b"), role: "bot", layer: "Hands-Free Auction Query", text: soldReply, timestamp: nowTime() },
+      ]);
+      setHandsFreeStatus(soldReply);
+      speakHandsFree(soldReply);
+      return;
+    }
+
+    // 5. Voice Auction Bid Command ("bid 200", "raise 500")
+    const bidMatch = cmd.match(/\b(?:bid|raise)\s+(\d+)/);
+    if (bidMatch && authPlayer) {
+      const amt = Number(bidMatch[1]);
+      if (amt > 0) {
+        setTab("auction");
+        setVoiceBidCommand({
+          id: uid("vbid"),
+          amount: amt,
+          playerId: authPlayer.id,
+        });
+        setHandsFreeStatus(`Bidding ${amt} LC...`);
+        speakHandsFree(`Bidding ${amt} Legend Coins.`);
+        return;
+      }
+    }
+    if (cmd === "bid" || cmd === "bid on him" || cmd === "place bid") {
+      if (authPlayer) {
+        setTab("auction");
+        setVoiceBidCommand({
+          id: uid("vbid"),
+          amount: 200,
+          playerId: authPlayer.id,
+        });
+        setHandsFreeStatus("Bidding 200 LC...");
+        speakHandsFree("Placing bid of 200 Legend Coins.");
+      } else {
+        setTab("auction");
+      }
+      return;
+    }
+
+    // 6. All Tabs Connected Hands-Free
+    if (cmd.includes("home") || cmd.includes("dashboard")) {
+      setTab("home");
+      setHandsFreeStatus("Tab: Home");
+      speakHandsFree("Opened Home.");
+      return;
+    }
+    if (cmd.includes("match") || cmd.includes("scorer") || cmd.includes("live score")) {
+      setTab("match");
+      if (ws.liveMatch) {
+        const curLm = ws.liveMatch;
+        const txt = `Match center opened. ${curLm.battingTeam} ${curLm.runs} for ${curLm.wickets} in ${formatOvers(curLm.balls)} overs.`;
+        setHandsFreeStatus(txt);
+        speakHandsFree(txt);
+      } else {
+        setHandsFreeStatus("Tab: Match Center");
+        speakHandsFree("Opened Match Center.");
+      }
+      return;
+    }
+    if (cmd.includes("auction")) {
+      setTab("auction");
+      setHandsFreeStatus("Tab: Auction Room");
+      speakHandsFree("Opened Auction Room.");
+      return;
+    }
+    if (cmd.includes("squad") || cmd.includes("players") || cmd.includes("team")) {
+      setTab("squad");
+      setHandsFreeStatus("Tab: Squad");
+      speakHandsFree(`Opened Squad. ${ws.players.length} players in ${ws.clubName}.`);
+      return;
+    }
+    if (cmd.includes("leader") || cmd.includes("mvp") || cmd.includes("ranking") || cmd.includes("cap")) {
+      setTab("leaderboard");
+      const topPl = [...ws.players].sort((a, b) => b.mvpPoints - a.mvpPoints)[0];
+      const txt = topPl
+        ? `Leaderboard opened. Top MVP is ${topPl.name} with ${topPl.mvpPoints} points.`
+        : "Leaderboard opened.";
+      setHandsFreeStatus(txt);
+      speakHandsFree(txt);
+      return;
+    }
+    if (cmd.includes("treasury") || cmd.includes("fund") || cmd.includes("finance") || cmd.includes("dues") || cmd.includes("fine")) {
+      setTab("treasury");
+      const totalDues = ws.players.reduce((s, p) => s + p.finesDue, 0);
+      const txt = `Treasury opened. Total pending dues are ${totalDues} rupees.`;
+      setHandsFreeStatus(txt);
+      speakHandsFree(txt);
+      return;
+    }
+    if (cmd.includes("setting") || cmd.includes("admin")) {
+      setTab("settings");
+      setHandsFreeStatus("Tab: Settings & Admin");
+      speakHandsFree("Opened Settings.");
+      return;
+    }
+    if (cmd.includes("legends bot") || cmd.includes("ai") || cmd.includes("bot")) {
+      setTab("ai");
+      const cleanQ = cmd.replace(/\b(open|ask|legends\s*bot|ai|bot)\b/g, "").trim();
+      if (cleanQ) {
+        setAiInput(cleanQ);
+        void askLegendBot(cleanQ);
+      } else {
+        setHandsFreeStatus("Tab: Legends Bot");
+        speakHandsFree("Opened Legends Bot.");
+      }
+      return;
+    }
+    if (cmd.includes("dj") || cmd.includes("music") || cmd.includes("song")) {
+      if (cmd.includes("next")) {
+        handleNextGlobalTrack();
+        setHandsFreeStatus("DJ: Next Track");
+      } else if (cmd.includes("play") || cmd.includes("pause")) {
+        handleToggleGlobalPlay();
+        setHandsFreeStatus("DJ: Play/Pause");
+      } else {
+        setShowDjModal(true);
+        setHandsFreeStatus("Opened Club DJ");
+      }
+      return;
+    }
+    if (cmd.includes("tv mode") || cmd.includes("big screen")) {
+      if (ws.liveMatch) {
+        setShowSmartTvMode(true);
+        setHandsFreeStatus("TV Scoreboard Opened");
+      }
+      return;
+    }
+    if (cmd.includes("field") || cmd.includes("tactic")) {
+      setShowFieldPlannerModal(true);
+      setHandsFreeStatus("Opened Tactical Field Planner");
+      speakHandsFree("Opened tactical field planner.");
+      return;
+    }
+    if (cmd.includes("pitch map") || cmd.includes("bowling spell") || cmd.includes("yorker")) {
+      setShowPitchMapModal(true);
+      setHandsFreeStatus("Opened Bowling Pitch Map");
+      speakHandsFree("Opened bowling pitch map and spell lab.");
+      return;
+    }
+    if (cmd.includes("balance") || cmd.includes("matchup") || cmd.includes("win edge")) {
+      setShowTeamBalanceModal(true);
+      setHandsFreeStatus("Opened Team Balance Lab");
+      speakHandsFree("Opened team balance and matchup simulator.");
+      return;
+    }
+    if (cmd.includes("roadmap") || cmd.includes("kit vault") || cmd.includes("gear") || cmd.includes("stat audit")) {
+      setShowKitRoadmapModal(true);
+      setHandsFreeStatus("Opened Kit Vault & Season Roadmap");
+      speakHandsFree("Opened kit vault and season roadmap.");
+      return;
+    }
+    if (cmd.includes("highlight") || cmd.includes("moment") || cmd.includes("reel script")) {
+      setShowHighlightsVaultModal(true);
+      setHandsFreeStatus("Opened Match Highlights Vault");
+      speakHandsFree("Opened match highlights vault.");
+      return;
+    }
+    if (cmd.includes("analytic") || cmd.includes("win prob") || cmd.includes("report") || cmd.includes("impact")) {
+      setShowProAnalyticsModal(true);
+      setHandsFreeStatus("Opened Pro Analytics Hub");
+      speakHandsFree("Opened pro analytics and win predictor.");
+      return;
+    }
+    if (cmd.includes("practice") || cmd.includes("drill") || cmd.includes("kit") || cmd.includes("milestone")) {
+      setShowPracticeKitModal(true);
+      setHandsFreeStatus("Opened Practice & Milestones Hub");
+      speakHandsFree("Opened practice drills and milestones.");
+      return;
+    }
+    if (cmd.includes("tournament") || cmd.includes("bracket") || cmd.includes("hall of fame")) {
+      setShowTournamentBracketModal(true);
+      setHandsFreeStatus("Opened Tournament & Hall of Fame");
+      speakHandsFree("Opened tournament bracket and club records.");
+      return;
+    }
+    if (cmd.includes("dossier") || cmd.includes("scouting") || cmd.includes("simulator")) {
+      setShowCareerDossierModal(true);
+      setHandsFreeStatus("Opened Player Career Dossier");
+      speakHandsFree("Opened player career dossier.");
+      return;
+    }
+    if (cmd.includes("rsvp") || cmd.includes("lineup") || cmd.includes("attendance")) {
+      setShowRsvpLineupModal(true);
+      setHandsFreeStatus("Opened RSVP & Auto-Lineup");
+      speakHandsFree("Opened squad RSVP matrix and auto lineup.");
+      return;
+    }
+    if (cmd.includes("auction strategy") || cmd.includes("purse planner")) {
+      setShowAuctionPlannerModal(true);
+      setHandsFreeStatus("Opened Auction Purse Planner");
+      speakHandsFree("Opened auction purse planner.");
+      return;
+    }
+    if (cmd.includes("finance hub") || cmd.includes("finance intel") || cmd.includes("ledger audit")) {
+      setShowFinanceIntelModal(true);
+      setHandsFreeStatus("Opened Finance Intelligence");
+      speakHandsFree("Opened club finance intelligence.");
+      return;
+    }
+    if (cmd.includes("voice studio") || cmd.includes("command center")) {
+      setShowVoiceStudioModal(true);
+      setHandsFreeStatus("Opened Hands-Free Studio");
+      return;
+    }
+    if (cmd.includes("test match") && isAdmin) {
+      startAdminSandboxTestMatch(true, 5);
+      return;
+    }
+
+    // Fallback: ask Legends Bot with spoken phrase
+    setTab("ai");
+    setAiInput(spoken);
+    void askLegendBot(spoken);
+  };
+
+  const toggleHandsFreeMode = () => {
+    if (handsFreeMode) {
+      handsFreeRef.current = false;
+      handsFreeSpeakingRef.current = false;
+      if (handsFreeRestartTimerRef.current !== null) {
+        window.clearTimeout(handsFreeRestartTimerRef.current);
+        handsFreeRestartTimerRef.current = null;
+      }
+      setHandsFreeMode(false);
+      setWakeWordArmed(false);
+      setHandsFreeStatus("Hands-Free Off");
+      try {
+        handsFreeActiveRecRef.current?.stop();
+      } catch {}
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const Rec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!Rec) {
+      setHandsFreeStatus("Voice recognition not supported on this browser");
+      return;
+    }
+
+    handsFreeRef.current = true;
+    setHandsFreeMode(true);
+    setWakeWordArmed(true);
+    setVoiceOutput(true);
+    setHandsFreeStatus("Hands-Free Active — Listening...");
+    speakHandsFree("Hands-free active. Say open scorecard, score four, open chat and type hi all, or ask how much Granth sold.");
+
+    const scheduleRestart = (delayMs: number) => {
+      if (!handsFreeRef.current) return;
+      if (handsFreeRestartTimerRef.current !== null) {
+        window.clearTimeout(handsFreeRestartTimerRef.current);
+      }
+      handsFreeRestartTimerRef.current = window.setTimeout(() => {
+        if (!handsFreeRef.current) return;
+        if (handsFreeSpeakingRef.current) {
+          scheduleRestart(250);
+          return;
+        }
+        startLoop();
+      }, delayMs);
+    };
+
+    const startLoop = () => {
+      if (!handsFreeRef.current) return;
+      if (handsFreeSpeakingRef.current) {
+        scheduleRestart(250);
+        return;
+      }
+      try {
+        try {
+          handsFreeActiveRecRef.current?.stop();
+        } catch {}
+        const rec = new Rec();
+        rec.lang = "en-IN";
+        rec.interimResults = false;
+        rec.maxAlternatives = 1;
+        rec.onresult = (ev) => {
+          const text = ev.results?.[0]?.[0]?.transcript || "";
+          if (text && !handsFreeSpeakingRef.current) {
+            handleHandsFreeSpoken(text);
+          }
+          scheduleRestart(300);
+        };
+        rec.onerror = () => {
+          scheduleRestart(600);
+        };
+        rec.onend = () => {
+          scheduleRestart(250);
+        };
+        handsFreeActiveRecRef.current = rec;
+        handsFreeRecRef.current = rec;
+        rec.start();
+        setHandsFreeStatus("Hands-Free Active — Listening...");
+      } catch {
+        scheduleRestart(750);
+      }
+    };
+
+    startLoop();
+  };
+
+  useEffect(() => {
+    if (!voiceChatCommand) return;
+    const msgToSend = voiceChatCommand.text.trim();
+    setVoiceChatCommand(null);
+    if (!msgToSend) return;
+    setTab("chat");
+    setChatText(msgToSend);
+  }, [voiceChatCommand]);
+
+  useEffect(() => {
+    return () => {
+      handsFreeRef.current = false;
+      if (handsFreeRestartTimerRef.current !== null) {
+        window.clearTimeout(handsFreeRestartTimerRef.current);
+      }
+      try {
+        handsFreeActiveRecRef.current?.stop();
+      } catch {}
+    };
+  }, []);
+
   const askLegendBot = async (rawPrompt: string) => {
     const prompt = rawPrompt.trim();
     if (!prompt || aiLoading) return;
@@ -11318,7 +15557,17 @@ function AppInner() {
     ]);
     setAiInput("");
 
-    const q = prompt.toLowerCase();
+    const q = prompt.toLowerCase().replace(/granth|grunt/g, "granth");
+
+    const soldAnswer = buildSoldPriceAnswer(q);
+    if (soldAnswer) {
+      setAiMessages((prev) => [
+        ...prev,
+        { id: uid("b"), role: "bot", layer: "Auction Sales Tracker", text: soldAnswer, timestamp: nowTime() },
+      ]);
+      speakAuctionVoice(soldAnswer, true);
+      return;
+    }
 
     if (q.includes("mvp") || q.includes("orange") || q.includes("purple") || q.includes("cap") || q.includes("top")) {
       const reply =
@@ -11542,6 +15791,24 @@ function AppInner() {
     allIlPlayers.find((p) => p.id === loginPlayerId) || allIlPlayers[0];
 
   if (!session || !authPlayer || !activeUserInWs) {
+    const loginHasFace = hasDeviceFaceId(selectedLoginPlayer.id);
+    const loginHasBio = hasDeviceBiometric(selectedLoginPlayer.id);
+    const biometricOnlyMode = (loginHasFace || loginHasBio) && !forceLoginPasswordField;
+
+    const completeBiometricSignIn = () => {
+      setSession({ playerId: selectedLoginPlayer.id });
+      setWorkspace("il");
+      setLoginPassword("");
+      setLoginError("");
+      setLoginFaceScanOpen(false);
+      setForceLoginPasswordField(false);
+      setLoginLogoTapCount(0);
+      setTab("home");
+      if (selectedLoginPlayer.finesDue > 0) {
+        setShowDuePopup(true);
+      }
+    };
+
     return (
       <div
         style={{
@@ -11560,9 +15827,25 @@ function AppInner() {
             <div
               className="il-crest"
               style={{ width: 66, height: 66, fontSize: 25, margin: "0 auto 12px auto" }}
+              onClick={() => {
+                const next = loginLogoTapCount + 1;
+                if (next >= 10) {
+                  setLoginLogoTapCount(0);
+                  setForceLoginPasswordField(true);
+                  playStadiumSfx("bid");
+                } else {
+                  setLoginLogoTapCount(next);
+                }
+              }}
+              title="IL Crest"
             >
               IL
             </div>
+            {loginLogoTapCount >= 5 && !forceLoginPasswordField && (
+              <div style={{ fontSize: 10, color: "#fde68a", fontWeight: 800, marginBottom: 4 }}>
+                {10 - loginLogoTapCount} more tap(s) for backup password...
+              </div>
+            )}
             <div
               className="il-pill"
               style={{ background: "rgba(251,191,36,0.18)", color: "#fde68a", marginBottom: 8 }}
@@ -11596,6 +15879,8 @@ function AppInner() {
                   onChange={(e) => {
                     setLoginPlayerId(e.target.value);
                     setLoginError("");
+                    setForceLoginPasswordField(false);
+                    setLoginLogoTapCount(0);
                   }}
                 >
                   {allIlPlayers.map((p) => (
@@ -11607,40 +15892,98 @@ function AppInner() {
               </div>
             </div>
 
-            <div>
-              <label style={{ fontSize: 11, color: "var(--muted)", fontWeight: 800, display: "block", marginBottom: 6, letterSpacing: "0.08em" }}>
-                PASSWORD
-              </label>
-              <div style={{ position: "relative" }}>
-                <input
-                  type={showLoginPass ? "text" : "password"}
-                  className="il-input"
-                  style={{ paddingRight: 42 }}
-                  placeholder="Enter your password"
-                  value={loginPassword}
-                  onChange={(e) => {
-                    setLoginPassword(e.target.value);
-                    setLoginError("");
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowLoginPass((v) => !v)}
-                  style={{
-                    position: "absolute",
-                    right: 10,
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    background: "transparent",
-                    border: "none",
-                    color: "#94a3b8",
-                    cursor: "pointer",
-                  }}
-                >
-                  {showLoginPass ? <EyeOff size={18} /> : <Eye size={18} />}
-                </button>
+            {biometricOnlyMode ? (
+              <div style={{ display: "grid", gap: 10 }}>
+                <div style={{ padding: 12, borderRadius: 14, background: "rgba(2,6,23,0.75)", border: "1px solid rgba(56,189,248,0.45)", textAlign: "center" }}>
+                  <div style={{ fontSize: 11, fontWeight: 900, color: "#7dd3fc", letterSpacing: "0.08em", marginBottom: 4 }}>
+                    DEVICE BIOMETRIC LOCK ACTIVE
+                  </div>
+                  <div style={{ fontSize: 12, color: "#cbd5e1", marginBottom: 10 }}>
+                    Sign in with your registered {loginHasFace && loginHasBio ? "Face ID or Fingerprint" : loginHasFace ? "Face ID" : "Fingerprint"} on this device.
+                  </div>
+                  <div style={{ display: "grid", gap: 8 }}>
+                    {loginHasFace && (
+                      <button
+                        type="button"
+                        className="il-btn il-btn-primary"
+                        style={{ padding: 13, fontSize: 15 }}
+                        onClick={() => {
+                          setLoginError("");
+                          setLoginFaceScanOpen(true);
+                        }}
+                      >
+                        <Eye size={17} /> Sign In with Face ID
+                      </button>
+                    )}
+                    {loginHasBio && (
+                      <button
+                        type="button"
+                        className="il-btn il-btn-emerald"
+                        style={{ padding: 13, fontSize: 15 }}
+                        onClick={async () => {
+                          setLoginError("");
+                          const ok = await verifyDeviceBiometric(selectedLoginPlayer.id);
+                          if (ok) {
+                            playStadiumSfx("bid");
+                            completeBiometricSignIn();
+                          } else {
+                            setLoginError("Fingerprint verification failed or cancelled.");
+                          }
+                        }}
+                      >
+                        <Shield size={17} /> Sign In with Fingerprint
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <label style={{ fontSize: 11, color: "var(--muted)", fontWeight: 800, letterSpacing: "0.08em" }}>
+                    PASSWORD
+                  </label>
+                  {(loginHasFace || loginHasBio) && (
+                    <button
+                      type="button"
+                      style={{ background: "none", border: "none", color: "#38bdf8", fontSize: 11, fontWeight: 800, cursor: "pointer", padding: 0 }}
+                      onClick={() => setForceLoginPasswordField(false)}
+                    >
+                      Back to Face ID / Fingerprint
+                    </button>
+                  )}
+                </div>
+                <div style={{ position: "relative" }}>
+                  <input
+                    type={showLoginPass ? "text" : "password"}
+                    className="il-input"
+                    style={{ paddingRight: 42 }}
+                    placeholder="Enter your password"
+                    value={loginPassword}
+                    onChange={(e) => {
+                      setLoginPassword(e.target.value);
+                      setLoginError("");
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowLoginPass((v) => !v)}
+                    style={{
+                      position: "absolute",
+                      right: 10,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      background: "transparent",
+                      border: "none",
+                      color: "#94a3b8",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {showLoginPass ? <EyeOff size={18} /> : <Eye size={18} />}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {loginError && (
               <div
@@ -11658,10 +16001,23 @@ function AppInner() {
               </div>
             )}
 
-            <button type="submit" className="il-btn il-btn-gold" style={{ padding: 13, fontSize: 15 }}>
-              <Lock size={16} /> Sign In
-            </button>
+            {!biometricOnlyMode && (
+              <button type="submit" className="il-btn il-btn-gold" style={{ padding: 13, fontSize: 15 }}>
+                <Lock size={16} /> Sign In
+              </button>
+            )}
           </form>
+
+          {loginFaceScanOpen && (
+            <AdminFaceIdModal
+              mode="verify"
+              playerId={selectedLoginPlayer.id}
+              playerName={selectedLoginPlayer.name}
+              actionTitle="Club Portal Sign In"
+              onSuccess={completeBiometricSignIn}
+              onClose={() => setLoginFaceScanOpen(false)}
+            />
+          )}
         </div>
       </div>
     );
@@ -12220,6 +16576,16 @@ function AppInner() {
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
+              className={"il-btn " + (handsFreeMode ? "il-btn-danger" : "il-btn-purple")}
+              style={{ padding: "7px 9px", fontSize: 11 }}
+              onClick={toggleHandsFreeMode}
+              title={handsFreeMode ? handsFreeStatus : "Start Hands-Free Voice Control"}
+            >
+              {handsFreeMode ? <Mic size={13} /> : <MicOff size={13} />}
+              {handsFreeMode ? "Hands-Free ON" : "Hands-Free"}
+            </button>
+            <button
+              type="button"
               className="il-btn il-btn-emerald"
               style={{ padding: "7px 9px", fontSize: 11 }}
               onClick={() => setShowDjModal(true)}
@@ -12377,6 +16743,129 @@ function AppInner() {
                     Rs.{clubNetBalance}
                   </div>
                 </div>
+              </div>
+            </div>
+
+            {/* PRO STADIUM COMMAND STRIP (1-TAP ACCESS TO ADVANCED TOOLS) */}
+            <div className="il-card" style={{ padding: "10px 12px" }}>
+              <div style={{ fontSize: 10, fontWeight: 900, color: "#fbbf24", letterSpacing: "0.08em", marginBottom: 8 }}>
+                ⚡ PRO STADIUM COMMAND HUB (1-TAP FAST ACCESS)
+              </div>
+              <div className="il-grid-4 il-resp-2" style={{ gap: 7 }}>
+                <button
+                  type="button"
+                  className="il-btn il-btn-purple"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowVoiceStudioModal(true)}
+                >
+                  🎙️ Voice Studio
+                </button>
+                <button
+                  type="button"
+                  className="il-btn il-btn-emerald"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowFieldPlannerModal(true)}
+                >
+                  🎯 Field Planner
+                </button>
+                <button
+                  type="button"
+                  className="il-btn il-btn-primary"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowProAnalyticsModal(true)}
+                >
+                  📊 Win Predictor
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowPracticeKitModal(true)}
+                >
+                  🏏 Drills &amp; Kit
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowTournamentBracketModal(true)}
+                >
+                  🏆 Knockout Cup
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowCareerDossierModal(true)}
+                >
+                  🧬 Career Dossier
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowRsvpLineupModal(true)}
+                >
+                  📋 RSVP &amp; Lineup
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowAuctionPlannerModal(true)}
+                >
+                  🪙 Auction Calc
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowFinanceIntelModal(true)}
+                >
+                  💳 Finance Intel
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowPitchMapModal(true)}
+                >
+                  🎯 Pitch Map
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowHighlightsVaultModal(true)}
+                >
+                  🎬 Highlights
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowKitRoadmapModal(true)}
+                >
+                  🎒 Kit &amp; Plan
+                </button>
+                <button
+                  type="button"
+                  className="il-btn"
+                  style={{ padding: "8px 6px", fontSize: 11 }}
+                  onClick={() => setShowTeamBalanceModal(true)}
+                >
+                  ⚖️ Team Balance
+                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    className="il-btn il-btn-gold"
+                    style={{ padding: "8px 6px", fontSize: 11 }}
+                    onClick={() => setShowFastMatchModal(true)}
+                  >
+                    ⚡ Fast Match
+                  </button>
+                )}
               </div>
             </div>
 
@@ -14141,6 +18630,22 @@ function AppInner() {
                       >
                         🎙️ Comm
                       </button>
+                      <button
+                        type="button"
+                        className="il-btn il-btn-emerald"
+                        style={{ padding: "7px 10px", fontSize: 12 }}
+                        onClick={() => setShowFieldPlannerModal(true)}
+                      >
+                        🎯 Field
+                      </button>
+                      <button
+                        type="button"
+                        className="il-btn il-btn-primary"
+                        style={{ padding: "7px 10px", fontSize: 12 }}
+                        onClick={() => setShowProAnalyticsModal(true)}
+                      >
+                        📊 Analytics
+                      </button>
                       <select
                         className="il-select"
                         style={{ width: "auto", padding: "5px 8px", fontSize: 11 }}
@@ -14973,17 +19478,34 @@ function AppInner() {
                     <span style={{ fontWeight: 900, fontSize: 14, display: "flex", alignItems: "center", gap: 6 }}>
                       <BarChart3 size={16} color="#38bdf8" /> Full Match Scorecard
                     </span>
-                    <button
-                      type="button"
-                      className="il-btn"
-                      style={{ padding: "5px 10px", fontSize: 11 }}
-                      onClick={() => {
-                        setScorecardInnTab(lm.innings);
-                        setShowFullScorecard((v) => !v);
-                      }}
-                    >
-                      {showFullScorecard ? "Hide Scorecard" : "View Batting & Bowling"}
-                    </button>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      {lm.isTestMatch && isAdmin && (
+                        <span className="il-pill" style={{ background: "rgba(251,191,36,0.25)", color: "#fde68a", border: "1px solid rgba(251,191,36,0.6)" }}>
+                          🧪 ADMIN TEST MATCH (NO STAT CHANGES)
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="il-btn"
+                        style={{ padding: "5px 10px", fontSize: 11 }}
+                        onClick={() => {
+                          setScorecardInnTab(lm.innings);
+                          setShowFullScorecard((v) => !v);
+                        }}
+                      >
+                        {showFullScorecard ? "Hide Scorecard" : "View Batting & Bowling"}
+                      </button>
+                      <button
+                        type="button"
+                        className={"il-btn " + (handsFreeMode ? "il-btn-gold" : "il-btn-purple")}
+                        style={{ padding: "5px 10px", fontSize: 11 }}
+                        onClick={toggleHandsFreeMode}
+                        title="Hands-free voice scorecard & ball scoring"
+                      >
+                        {handsFreeMode ? <Mic size={13} /> : <MicOff size={13} />}
+                        {handsFreeMode ? "Hands-Free ON" : "Hands-Free Scorecard"}
+                      </button>
+                    </div>
                   </div>
 
                   {showFullScorecard && (() => {
@@ -15163,6 +19685,9 @@ function AppInner() {
               }));
             }}
             onOpenCaptainWheel={() => setShowCaptainWheelModal(true)}
+            voiceBidCommand={voiceBidCommand}
+            onSoldHistoryChange={(recs) => setAuctionSoldRecords(recs)}
+            onClearVoiceBid={() => setVoiceBidCommand(null)}
             onAddAuctionPlayer={(name, jerseyNo, role) => {
               const newId = "p" + (allIlPlayers.length + 1) + "_" + Date.now().toString(36).slice(-3);
               const created: Player = {
@@ -16411,7 +20936,23 @@ function AppInner() {
             : filteredByMode;
           const isOnlineSync = chatStatus === "Live Sync";
 
+          useEffect(() => {
+            if (!voiceChatCommand) return;
+            const msgToSend = voiceChatCommand.text.trim();
+            if (msgToSend) {
+              setChatText(msgToSend);
+              const timer = window.setTimeout(() => {
+                sendQuickLockerMsg(msgToSend);
+              }, 120);
+              setVoiceChatCommand(null);
+              return () => window.clearTimeout(timer);
+            } else {
+              setVoiceChatCommand(null);
+            }
+          }, [voiceChatCommand]);
+
           const sendQuickLockerMsg = (bodyText: string) => {
+            if (!authPlayer) return;
             const clean = bodyText.trim();
             if (!clean || chatSending) return;
             const finalBody = chatReplyTo
@@ -17038,6 +21579,95 @@ function AppInner() {
                 </div>
 
                 <div className="il-card" style={{ marginBottom: 0 }}>
+                  {isAdmin && authPlayer && (
+                    <div style={{ marginBottom: 14, padding: 12, borderRadius: 14, background: "rgba(2,6,23,0.78)", border: "1px solid rgba(56,189,248,0.45)" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, flexWrap: "wrap", gap: 4 }}>
+                        <span style={{ fontWeight: 900, fontSize: 13, color: "#7dd3fc" }}>
+                          🔐 Face ID &amp; Fingerprint (This Device Only)
+                        </span>
+                        <span
+                          className="il-pill"
+                          style={{
+                            background: (deviceFaceRegistered || deviceBioRegistered) ? "rgba(52,211,153,0.22)" : "rgba(148,163,184,0.18)",
+                            color: (deviceFaceRegistered || deviceBioRegistered) ? "#6ee7b7" : "#cbd5e1",
+                            fontSize: 9,
+                          }}
+                        >
+                          {deviceFaceRegistered && deviceBioRegistered
+                            ? "FACE ID + FINGERPRINT"
+                            : deviceFaceRegistered
+                            ? "FACE ID ACTIVE"
+                            : deviceBioRegistered
+                            ? "FINGERPRINT ACTIVE"
+                            : "NOT REGISTERED"}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 10 }}>
+                        On this device, both Login and Admin PIN unlock via Face ID / Fingerprint (tap the IL logo 10 times on login if you ever need backup password). Other devices use Passcode.
+                      </div>
+                      <div className="il-grid-2" style={{ gap: 6, marginBottom: 6 }}>
+                        <button
+                          type="button"
+                          className="il-btn il-btn-primary"
+                          style={{ fontSize: 11 }}
+                          onClick={() => {
+                            setFaceEnrollPass("primary");
+                            setFaceIdActionTitle(deviceFaceRegistered ? "Re-Enroll Face (No Glasses)" : "Enroll Face (No Glasses)");
+                            setFaceIdModalMode("register");
+                          }}
+                        >
+                          {deviceFaceRegistered ? "Re-Enroll (No Glasses)" : "Enroll Face (No Glasses)"}
+                        </button>
+                        <button
+                          type="button"
+                          className="il-btn il-btn-gold"
+                          style={{ fontSize: 11 }}
+                          onClick={() => {
+                            setFaceEnrollPass("glasses");
+                            setFaceIdActionTitle("Add Glasses Profile (Samsung Style)");
+                            setFaceIdModalMode("register");
+                          }}
+                        >
+                          {deviceGlassesRegistered ? "Update Glasses Look" : "+ Add With Glasses"}
+                        </button>
+                        <button
+                          type="button"
+                          className="il-btn il-btn-emerald"
+                          style={{ fontSize: 12 }}
+                          onClick={async () => {
+                            const ok = await registerDeviceBiometric(authPlayer.id, authPlayer.name);
+                            if (ok) {
+                              setDeviceBioRegistered(true);
+                              setPassNotice("Fingerprint / Device Biometric registered on this device!");
+                              playStadiumSfx("bid");
+                            } else {
+                              setPassNotice("Fingerprint prompt cancelled or not supported on this browser.");
+                            }
+                          }}
+                        >
+                          {deviceBioRegistered ? "Re-Register Fingerprint" : "Register Fingerprint"}
+                        </button>
+                      </div>
+                      {(deviceFaceRegistered || deviceBioRegistered) && (
+                        <button
+                          type="button"
+                          className="il-btn il-btn-danger"
+                          style={{ width: "100%", fontSize: 11, padding: "6px 10px" }}
+                          onClick={() => {
+                            try {
+                              localStorage.removeItem(FACE_ID_STORAGE_PREFIX + authPlayer.id);
+                              localStorage.removeItem(BIO_CRED_STORAGE_PREFIX + authPlayer.id);
+                            } catch {}
+                            setDeviceFaceRegistered(false);
+                            setDeviceBioRegistered(false);
+                          }}
+                        >
+                          Remove Face ID &amp; Fingerprint from This Device
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   <div style={{ fontWeight: 800, marginBottom: 10 }}>Display &amp; Sound Preferences</div>
                   <div className="il-grid-2" style={{ gap: 8 }}>
                     <button
@@ -17150,6 +21780,39 @@ function AppInner() {
                         <button type="button" className="il-btn il-btn-emerald" style={{ fontSize: 12 }} onClick={() => setShowDjModal(true)}>
                           <MusicSvg size={14} /> Club DJ &amp; Radio
                         </button>
+                      </div>
+
+                      {/* ADMIN-ONLY TEST MATCH LAUNCHER (TEAMS & STATS UNCHANGED) */}
+                      <div style={{ marginTop: 12, padding: 11, borderRadius: 12, background: "rgba(2,6,23,0.78)", border: "1px solid rgba(251,191,36,0.45)" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                          <span style={{ fontSize: 12, fontWeight: 900, color: "#fde68a" }}>
+                            🧪 Admin Test Match (Scorecard Sandbox)
+                          </span>
+                          <span className="il-pill" style={{ background: "rgba(52,211,153,0.2)", color: "#6ee7b7", fontSize: 9 }}>
+                            TEAMS &amp; STATS LOCKED
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 8 }}>
+                          Test live scoring &amp; full scorecard without changing current teams, career stats, or match history.
+                        </div>
+                        <div className="il-grid-2" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="il-btn il-btn-gold"
+                            style={{ fontSize: 11 }}
+                            onClick={() => startAdminSandboxTestMatch(true, 5)}
+                          >
+                            🧪 Start Test Match (Keep Teams)
+                          </button>
+                          <button
+                            type="button"
+                            className="il-btn il-btn-purple"
+                            style={{ fontSize: 11 }}
+                            onClick={() => startAdminSandboxTestMatch(true, 2)}
+                          >
+                            ⚡ 2-Over Quick Test
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -18908,6 +23571,42 @@ function AppInner() {
         </div>
       )}
 
+      {faceIdModalMode && authPlayer && (
+        <AdminFaceIdModal
+          mode={faceIdModalMode}
+          enrollmentPass={faceEnrollPass}
+          playerId={authPlayer.id}
+          playerName={authPlayer.name}
+          actionTitle={faceIdActionTitle || "Admin Verification"}
+          onSuccess={() => {
+            if (faceIdModalMode === "register") {
+              setDeviceFaceRegistered(hasDeviceFaceId(authPlayer.id));
+              setDeviceGlassesRegistered(hasDeviceGlassesFace(authPlayer.id));
+              setFaceIdModalMode(null);
+            } else {
+              setFaceIdModalMode(null);
+              const fn = pendingAdminActionRef.current;
+              pendingAdminActionRef.current = null;
+              if (fn) fn();
+            }
+          }}
+          onFallbackPasscode={
+            faceIdModalMode === "verify"
+              ? () => {
+                  setFaceIdModalMode(null);
+                  setPinModalTitle(faceIdActionTitle || "Admin Verification");
+                  setPinInput("");
+                  setPinError("");
+                }
+              : undefined
+          }
+          onClose={() => {
+            setFaceIdModalMode(null);
+            pendingAdminActionRef.current = null;
+          }}
+        />
+      )}
+
       {pinModalTitle && (
         <div className="il-modal-backdrop">
           <div className="il-modal">
@@ -19864,6 +24563,171 @@ function AppInner() {
           crr={lmCrr}
           rrr={lmRrr}
           onClose={() => setShowSmartTvMode(false)}
+        />
+      )}
+
+      {showFieldPlannerModal && (
+        <TacticalFieldPlannerModal
+          players={ws.players}
+          liveMatch={lm}
+          clubName={ws.clubName}
+          onClose={() => setShowFieldPlannerModal(false)}
+        />
+      )}
+
+      {showProAnalyticsModal && (
+        <ProAnalyticsHubModal
+          players={ws.players}
+          liveMatch={lm}
+          matchHistory={ws.matchHistory}
+          clubName={ws.clubName}
+          onClose={() => setShowProAnalyticsModal(false)}
+        />
+      )}
+
+      {showPracticeKitModal && (
+        <FitnessDrillAndPracticeHubModal
+          players={ws.players}
+          clubName={ws.clubName}
+          onClose={() => setShowPracticeKitModal(false)}
+        />
+      )}
+
+      {showTournamentBracketModal && (
+        <SeasonTournamentBracketModal
+          clubName={ws.clubName}
+          players={ws.players}
+          matchHistory={ws.matchHistory}
+          onOpenPoster={(cfg) => setPosterConfig(cfg)}
+          onClose={() => setShowTournamentBracketModal(false)}
+        />
+      )}
+
+      {showCareerDossierModal && (
+        <PlayerCareerDossierModal
+          players={ws.players}
+          clubName={ws.clubName}
+          onClose={() => setShowCareerDossierModal(false)}
+        />
+      )}
+
+      {showRsvpLineupModal && (
+        <ClubMatchSchedulerAndAttendanceHubModal
+          players={ws.players}
+          poll={ws.poll}
+          clubName={ws.clubName}
+          onClose={() => setShowRsvpLineupModal(false)}
+        />
+      )}
+
+      {showAuctionPlannerModal && (
+        <AuctionStrategyAndPursePlannerModal
+          players={ws.players}
+          clubName={ws.clubName}
+          onClose={() => setShowAuctionPlannerModal(false)}
+        />
+      )}
+
+      {showFinanceIntelModal && (
+        <ClubTreasuryAnalyticsAndLedgerHubModal
+          players={ws.players}
+          treasury={ws.treasury}
+          clubName={ws.clubName}
+          onClose={() => setShowFinanceIntelModal(false)}
+        />
+      )}
+
+      {showPitchMapModal && (
+        <BowlingSpellAndLineLengthAnalyzerModal
+          players={ws.players}
+          liveMatch={lm}
+          clubName={ws.clubName}
+          onClose={() => setShowPitchMapModal(false)}
+        />
+      )}
+
+      {showTeamBalanceModal && (
+        <TeamBalanceAndMatchupSimulatorModal
+          players={ws.players}
+          scheduledMatch={ws.scheduledMatch}
+          clubName={ws.clubName}
+          onClose={() => setShowTeamBalanceModal(false)}
+        />
+      )}
+
+      {showKitRoadmapModal && (
+        <ClubEquipmentAndSeasonRoadmapHubModal
+          players={ws.players}
+          clubName={ws.clubName}
+          matchHistory={ws.matchHistory}
+          onClose={() => setShowKitRoadmapModal(false)}
+        />
+      )}
+
+      {showHighlightsVaultModal && (
+        <MatchHighlightsAndMomentVaultModal
+          liveMatch={lm}
+          matchHistory={ws.matchHistory}
+          clubName={ws.clubName}
+          onClose={() => setShowHighlightsVaultModal(false)}
+        />
+      )}
+
+      {showVoiceStudioModal && (
+        <HandsFreeCommandStudioModal
+          handsFreeMode={handsFreeMode}
+          handsFreeStatus={handsFreeStatus}
+          autoAnnounceBalls={autoAnnounceBalls}
+          transcriptHistory={voiceTranscriptHistory}
+          isAdmin={isAdmin}
+          hasLiveMatch={Boolean(lm && !lm.isCompleted)}
+          onToggleHandsFree={toggleHandsFreeMode}
+          onToggleAutoAnnounce={() => setAutoAnnounceBalls((v) => !v)}
+          onExecuteVoiceCommand={(phrase) => handleHandsFreeSpoken(phrase)}
+          onClose={() => setShowVoiceStudioModal(false)}
+        />
+      )}
+
+      {showFastMatchModal && (
+        <FastMatchExpressModal
+          players={ws.players}
+          poll={ws.poll}
+          clubName={ws.clubName}
+          isAdmin={isAdmin}
+          onStartAdminTestMatch={startAdminSandboxTestMatch}
+          onQuickCreateAndLaunch={({ title, overs, teamAName, teamBName, selectedIds, randomize }) => {
+            const chosenPlayers = ws.players.filter((p) => selectedIds.includes(p.id));
+            if (chosenPlayers.length < 4) return;
+            const { teamA, teamB } = splitTeamsFairly(chosenPlayers, randomize);
+            const capA = autoPickCaptains(teamA);
+            const capB = autoPickCaptains(teamB);
+            const newSched: ScheduledMatch = {
+              id: uid("sch"),
+              title,
+              dateTime: new Date().toISOString().slice(0, 16),
+              overs,
+              selectedPlayerIds: selectedIds,
+              teamAName,
+              teamBName,
+              teamAIds: teamA.map((p) => p.id),
+              teamBIds: teamB.map((p) => p.id),
+              teamACaptain: capA.captain,
+              teamAViceCaptain: capA.viceCaptain,
+              teamBCaptain: capB.captain,
+              teamBViceCaptain: capB.viceCaptain,
+              tossWinner: "",
+              tossDecision: "",
+              checklist: [
+                { id: uid("chk"), label: "Wind-ball & Stumps ready", done: true },
+                { id: uid("chk"), label: "Boundary cones placed", done: true },
+              ],
+              turfRules: { ...DEFAULT_TURF_RULES },
+            };
+            updateWorkspace((prevWs) => ({ ...prevWs, scheduledMatch: newSched }));
+            setTab("match");
+            setUmpireBanner("⚡ Express Match Created! Flip coin or start live scoring.");
+          }}
+          onClose={() => setShowFastMatchModal(false)}
         />
       )}
 
