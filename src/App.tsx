@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   subscribeLockerChat,
   sendCloudLockerMessage,
@@ -6,6 +6,7 @@ import {
   type CloudChatMessage,
 } from "./firebaseChat";
 import { loadBinState, saveBinState } from "./jsonbinSync";
+import { BiometricPrompt, useBiometricGate } from "./components/BiometricPrompt";
 import {
   Home,
   Trophy,
@@ -1285,10 +1286,10 @@ function buildThemeCss(theme: ThemeKey): string {
     "@keyframes btnBreathe { 0%, 100% { box-shadow: 0 4px 16px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.22); } 50% { box-shadow: 0 6px 24px var(--accent-glow), 0 0 14px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.34); } }",
     "body::before { content: ''; position: fixed; inset: 0; pointer-events: none; z-index: 0; background: radial-gradient(circle at 18% 12%, var(--accent-glow) 0%, transparent 42%), radial-gradient(circle at 82% 18%, rgba(251, 191, 36, 0.14) 0%, transparent 40%), radial-gradient(circle at 50% 92%, rgba(52, 211, 153, 0.1) 0%, transparent 45%), repeating-linear-gradient(90deg, rgba(255,255,255,0.015) 0px, rgba(255,255,255,0.015) 1px, transparent 1px, transparent 48px); }",
     ".il-app-layout { position: relative; z-index: 1; }",
-    ".il-fut-card { position: relative; background: linear-gradient(160deg, rgba(15, 31, 74, 0.98) 0%, rgba(5, 11, 27, 0.99) 100%); border: 1.5px solid rgba(251, 191, 36, 0.45); border-radius: 20px; overflow: hidden; box-shadow: 0 14px 34px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.14); display: flex; flex-direction: column; transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s ease, border-color 0.22s ease; }",
+    ".il-fut-card { position: relative; background: linear-gradient(160deg, rgba(15, 31, 74, 0.98) 0%, rgba(5, 11, 27, 0.99) 100%); border: 1.5px solid rgba(251, 191, 36, 0.45); border-radius: 20px; overflow: hidden; box-shadow: 0 14px 34px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.14); display: flex; flex-direction: column; transition: transform 0.4s var(--ease-apple-spring), box-shadow 0.4s var(--ease-apple-spring), border-color 0.4s var(--ease-apple-spring); }",
     ".il-fut-card::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 42%; background: linear-gradient(90deg, transparent, rgba(255,255,255,0.16), transparent); transform: translateX(-140%) skewX(-20deg); pointer-events: none; }",
     ".il-fut-card:hover { transform: translateY(-4px) scale(1.012); border-color: var(--gold); box-shadow: 0 20px 44px rgba(0, 0, 0, 0.65), 0 0 24px var(--accent-glow); }",
-    ".il-fut-card:hover::after { animation: holoSweep 0.85s ease-out forwards; }",
+    ".il-fut-card:hover::after { animation: holoSweep 0.85s var(--ease-apple-spring) forwards; }",
     ".il-fut-card.rarity-mythic { border-color: rgba(251, 191, 36, 0.92); background: linear-gradient(160deg, rgba(76, 5, 25, 0.92) 0%, rgba(23, 37, 84, 0.96) 52%, rgba(45, 26, 4, 0.98) 100%); box-shadow: 0 16px 38px rgba(225, 29, 72, 0.28), 0 0 22px rgba(251, 191, 36, 0.32); }",
     ".il-fut-card.rarity-legendary { border-color: rgba(251, 191, 36, 0.78); background: linear-gradient(160deg, rgba(69, 26, 3, 0.92) 0%, rgba(15, 23, 42, 0.98) 65%); box-shadow: 0 16px 36px rgba(245, 158, 11, 0.24); }",
     ".il-fut-card.rarity-epic { border-color: rgba(167, 139, 250, 0.72); background: linear-gradient(160deg, rgba(46, 16, 101, 0.92) 0%, rgba(10, 18, 40, 0.98) 65%); }",
@@ -13873,6 +13874,8 @@ function AppInner() {
   const [faceIdActionTitle, setFaceIdActionTitle] = useState<string>("");
   const [deviceFaceRegistered, setDeviceFaceRegistered] = useState<boolean>(false);
   const [deviceGlassesRegistered, setDeviceGlassesRegistered] = useState<boolean>(false);
+  const [showBiometricPrompt, setShowBiometricPrompt] = useState<boolean>(false);
+  const [biometricPromptConfig, setBiometricPromptConfig] = useState<{ title: string; actionName: string }>({ title: "", actionName: "" });
   const pendingAdminActionRef = useRef<(() => void) | null>(null);
 
   const [showGmLoginModal, setShowGmLoginModal] = useState<boolean>(false);
@@ -15750,24 +15753,39 @@ function AppInner() {
   const requireAdminPin = (title: string, action: () => void) => {
     if (!isAdmin) return;
     pendingAdminActionRef.current = action;
-    if (authPlayer && hasDeviceFaceId(authPlayer.id)) {
-      setFaceIdActionTitle(title);
-      setFaceIdModalMode("verify");
-      return;
-    }
-    if (authPlayer && hasDeviceBiometric(authPlayer.id)) {
-      void verifyDeviceBiometric(authPlayer.id).then((ok) => {
-        if (ok) {
-          const fn = pendingAdminActionRef.current;
-          pendingAdminActionRef.current = null;
-          if (fn) fn();
-        } else {
-          setPinModalTitle(title);
-          setPinInput("");
-          setPinError("Fingerprint failed — enter Admin PIN.");
-        }
-      });
-      return;
+    if (authPlayer) {
+      // Try Face ID first
+      if (hasDeviceFaceId(authPlayer.id)) {
+        setFaceIdActionTitle(title);
+        setFaceIdModalMode("verify");
+        return;
+      }
+      // Try WebAuthn biometric (fingerprint/face unlock)
+      if (hasDeviceBiometric(authPlayer.id)) {
+        void verifyDeviceBiometric(authPlayer.id).then((ok) => {
+          if (ok) {
+            const fn = pendingAdminActionRef.current;
+            pendingAdminActionRef.current = null;
+            if (fn) fn();
+          } else {
+            setPinModalTitle(title);
+            setPinInput("");
+            setPinError("Biometric failed — enter Admin PIN.");
+          }
+        });
+        return;
+      }
+      // New Apple-style biometric prompt for devices without enrolled credentials
+      if (typeof window !== "undefined" && window.PublicKeyCredential &&
+          typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === "function") {
+        window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then((available) => {
+          if (available) {
+            setShowBiometricPrompt(true);
+            setBiometricPromptConfig({ title, actionName: title });
+            return;
+          }
+        }).catch(() => {});
+      }
     }
     setPinModalTitle(title);
     setPinInput("");
@@ -22655,14 +22673,14 @@ function AppInner() {
                   if (squadSortBy === "name") return a.name.localeCompare(b.name);
                   return b.mvpPoints - a.mvpPoints;
                 })
-                .map((p) => {
+                .map((p, idx) => {
                 const rarityClass = "rarity-" + (p.badgeRarity || "Common").toLowerCase();
                 const srText = p.ballsFaced > 0 ? ((p.runs / p.ballsFaced) * 100).toFixed(0) : "0";
                 const econVal = playerEconomyRate(p);
                 const econText = econVal !== null ? econVal.toFixed(1) : "—";
                 const ovrScore = computePlayerOvrRating(p);
                 return (
-                <div key={p.id} className={"il-fut-card " + rarityClass}>
+                <div key={p.id} className={"il-fut-card " + rarityClass + " reveal-scale delay-" + Math.min(idx + 1, 5)}>
                   <div
                     className="il-fut-photo-wrap"
                     onClick={() => {
@@ -26387,6 +26405,24 @@ function AppInner() {
             setFaceIdModalMode(null);
             pendingAdminActionRef.current = null;
           }}
+        />
+      )}
+
+      {showBiometricPrompt && (
+        <BiometricPrompt
+          isOpen={showBiometricPrompt}
+          onClose={() => {
+            setShowBiometricPrompt(false);
+            pendingAdminActionRef.current = null;
+          }}
+          onSuccess={() => {
+            const fn = pendingAdminActionRef.current;
+            pendingAdminActionRef.current = null;
+            if (fn) fn();
+          }}
+          title={biometricPromptConfig.title || "Biometric Authentication"}
+          actionName={biometricPromptConfig.actionName || "this action"}
+          description="Verify your identity to access sensitive admin controls"
         />
       )}
 
