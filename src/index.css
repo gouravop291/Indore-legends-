@@ -46,7 +46,53 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Layout Helpers */
+/* Animations */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes live-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.5; transform: scale(1.2); }
+  }
+  @keyframes score-pop {
+    0% { transform: scale(1); }
+    50% { transform: scale(1.15); color: var(--gold); }
+    100% { transform: scale(1); }
+  }
+  @keyframes boundary-flash {
+    0%, 100% { background: transparent; }
+    50% { background: rgba(250, 204, 21, 0.2); }
+  }
+  @keyframes wicket-shake {
+    0%, 100% { transform: translateX(0); }
+    20%, 60% { transform: translateX(-4px); }
+    40%, 80% { transform: translateX(4px); }
+  }
+  @keyframes fade-slide-up {
+    from { opacity: 0; transform: translateY(20px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes bid-glow {
+    0%, 100% { box-shadow: 0 0 10px var(--emerald); }
+    50% { box-shadow: 0 0 20px var(--emerald); }
+  }
+  @keyframes msg-in {
+    from { opacity: 0; transform: scale(0.9) translateY(10px); }
+    to { opacity: 1; transform: scale(1) translateY(0); }
+  }
+  @keyframes modal-enter {
+    from { opacity: 0; transform: translateY(50px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+}
+
+.animate-pulse-live { animation: live-pulse 2s infinite; }
+.animate-score-pop { animation: score-pop 0.3s ease-out; }
+.animate-boundary-flash { animation: boundary-flash 0.5s ease-out; }
+.animate-wicket-shake { animation: wicket-shake 0.4s ease-in-out; }
+.animate-fade-slide-up { animation: fade-slide-up 0.4s ease-out forwards; }
+.animate-bid-glow { animation: bid-glow 1.5s infinite; }
+.animate-msg-in { animation: msg-in 0.3s ease-out; }
+.animate-modal-enter { animation: modal-enter 0.3s ease-out; }
+
 .stack {
   display: flex;
   flex-direction: column;
