@@ -1,3 +1,6 @@
+@import "./styles/dj.css";
+@import "./styles/dj-animations.css";
+
 :root {
   --bg-pitch: #050816;
   --bg-card: rgba(15, 23, 42, 0.88);

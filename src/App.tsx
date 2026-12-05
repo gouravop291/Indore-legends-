@@ -7,6 +7,7 @@ import {
 } from "./firebaseChat";
 import { loadBinState, saveBinState } from "./jsonbinSync";
 import { BiometricPrompt, useBiometricGate } from "./components/BiometricPrompt";
+import { DJDashboard } from "./components/dj/DJDashboard";
 import {
   Home,
   Trophy,
@@ -53,9 +54,11 @@ import {
   Check,
   Download,
   Upload,
+  Music,
+  Radio,
 } from "lucide-react";
 
-type TabKey = "home" | "match" | "auction" | "squad" | "leaderboard" | "treasury" | "chat" | "ai" | "settings";
+type TabKey = "home" | "match" | "auction" | "squad" | "leaderboard" | "treasury" | "chat" | "ai" | "settings" | "dj";
 type SfxKind = "bid" | "tick" | "gavel" | "sold" | "unsold" | "trumpet" | "airhorn" | "stump" | "roar" | "duck" | "fireworks";
 
 interface TurfRules {
@@ -533,12 +536,7 @@ interface PieSlice {
   color: string;
 }
 
-const STORAGE_KEY = "indore_legends_pro_v6";
-const PENDING_SYNC_KEY = "indore_legends_pending_bin_sync_v1";
-const ADMIN_PIN = "450718";
-const DEFAULT_LAUNCH_TIME = "2026-11-28T16:00:00+05:30";
-const PERMANENT_ADMIN_IDS = ["p1", "p2"];
-const SPIN_OWNER_ID = "p1";
+import { STORAGE_KEY, PENDING_SYNC_KEY, ADMIN_PIN, DEFAULT_LAUNCH_TIME, PERMANENT_ADMIN_IDS, SPIN_OWNER_ID } from "./constants/app";
 
 const CODE39_MAP: Record<string, string> = {
   "0": "nnnwwnwnn",
@@ -18862,6 +18860,7 @@ function AppInner() {
     { id: "treasury", label: "Finance", icon: <Wallet size={17} /> },
     { id: "chat", label: "Chat", icon: <MessageSquare size={17} /> },
     { id: "ai", label: "LegendBot", icon: <Bot size={17} /> },
+    { id: "dj", label: "DJ", icon: <Radio size={17} /> },
     { id: "settings", label: "Settings", icon: <Settings size={17} /> },
   ];
 
@@ -18870,6 +18869,7 @@ function AppInner() {
     { id: "match", label: "Matches", icon: <Trophy size={18} /> },
     { id: "auction", label: "Auction", icon: <GavelSvg size={18} /> },
     { id: "squad", label: "Squad", icon: <Users size={18} /> },
+    { id: "dj", label: "DJ", icon: <Radio size={18} /> },
   ];
   const isMoreTabActive = ["leaderboard", "treasury", "chat", "ai", "settings"].includes(tab);
 
@@ -25790,6 +25790,20 @@ function AppInner() {
             )}
           </div>
         )}
+
+        {/* DJ TAB */}
+        {tab === "dj" && (
+          <div className="il-section-gap">
+            <DJDashboard
+              userId={authPlayer.id}
+              userName={authPlayer.name}
+              clientId={import.meta.env.VITE_GOOGLE_CLIENT_ID || ""}
+              clientSecret={import.meta.env.VITE_GOOGLE_CLIENT_SECRET || ""}
+              redirectUri={window.location.origin}
+            />
+          </div>
+        )}
+
       </main>
 
       {/* END-OF-OVER CHOOSE NEW BOWLER POPUP */}
