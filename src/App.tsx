@@ -1271,7 +1271,11 @@ function buildThemeCss(theme: ThemeKey): string {
     ".il-coin-spin { animation: coinSpin 0.75s ease-in-out; }",
     ".il-app-layout { display: flex; min-height: 100vh; max-width: 1240px; margin: 0 auto; }",
     ".il-sidebar { width: 220px; flex-shrink: 0; background: rgba(6, 12, 29, 0.94); border-right: 1px solid var(--accent-glow); padding: 16px 12px; display: flex; flex-direction: column; justify-content: space-between; position: sticky; top: 0; height: 100vh; }",
-    ".il-main { flex: 1; min-width: 0; padding: 12px 14px 96px 14px; }",
+    ".il-main { flex: 1; min-width: 0; padding: 12px 14px 120px 14px; overflow-y: auto; overflow-x: hidden; height: 100vh; position: relative; }",
+    ".il-main::-webkit-scrollbar { width: 8px; }",
+    ".il-main::-webkit-scrollbar-track { background: transparent; }",
+    ".il-main::-webkit-scrollbar-thumb { background: rgba(251, 191, 36, 0.4); border-radius: 4px; }",
+    ".il-main::-webkit-scrollbar-thumb:hover { background: rgba(251, 191, 36, 0.7); }",
     "@media (max-width: 860px) { .il-sidebar { display: none; } .il-main { padding: 10px 10px 92px 10px; } }",
     "@media (min-width: 861px) { .il-mobile-nav { display: none !important; } .il-main { padding-bottom: 24px; } }",
     ".il-side-btn { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid transparent; background: transparent; color: var(--muted); font-weight: 700; font-size: 13px; cursor: pointer; text-align: left; }",
@@ -13804,6 +13808,22 @@ function AppInner() {
   const lastSyncedLiveMatchJsonRef = useRef<string>("");
   const latestStateRef = useRef<AppState>(state);
   latestStateRef.current = state;
+
+  // IntersectionObserver for scroll-triggered animations
+  const [scrollObserver, setScrollObserver] = useState<IntersectionObserver | null>(null);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add("is-visible");
+          observer.unobserve(entry.target);
+        }
+      });
+    }, { rootMargin: "0px 0px -50px 0px", threshold: 0.1 });
+    setScrollObserver(observer);
+    return () => observer.disconnect();
+  }, []);
 
   // Celebration Animation Overlay
   const [celebration, setCelebration] = useState<CelebrationEvent | null>(null);
@@ -27770,6 +27790,148 @@ function AppInner() {
           </button>
         </div>
       </nav>
+
+      {/* Floating Live Action Buttons - Apple-style */}
+      <div className="il-floating-actions" style={{
+        position: 'fixed',
+        bottom: 100,
+        right: 16,
+        zIndex: 60,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 12,
+        pointerEvents: 'none'
+      }}>
+        {/* Live Score Floating Button */}
+        {lm && (
+          <button
+            type="button"
+            className="il-floating-btn il-floating-live"
+            style={{
+              pointerEvents: 'auto',
+              background: 'linear-gradient(135deg, #f43f5e, #fb7185)',
+              boxShadow: '0 8px 24px rgba(244, 63, 94, 0.5), 0 0 0 4px rgba(244, 63, 94, 0.15)',
+              border: '2px solid rgba(255,255,255,0.3)',
+              width: 56,
+              height: 56,
+              borderRadius: 28,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+              animation: 'floatPulse 2s ease-in-out infinite',
+              transition: 'transform 0.3s var(--ease-apple-spring), box-shadow 0.3s var(--ease-apple-spring)',
+            }}
+            onClick={() => { setTab('match'); setShowFullScorecard(true); }}
+            title="Live Score"
+          >
+            <Activity size={22} style={{ color: '#fff', filter: 'drop-shadow(0 2px 4px rgba(0,0,0,0.3))' }} />
+            <span style={{
+              position: 'absolute',
+              top: -4,
+              right: -4,
+              background: '#fff',
+              color: '#f43f5e',
+              borderRadius: 10,
+              padding: '2px 6px',
+              fontSize: 10,
+              fontWeight: 900,
+              fontVariantNumeric: 'tabular-nums'
+            }}>
+              {lm.runs}/{lm.wickets}
+            </span>
+          </button>
+        )}
+
+        {/* Auction Live Floating Button */}
+        {auctionLiveActive && (
+          <button
+            type="button"
+            className="il-floating-btn il-floating-auction"
+            style={{
+              pointerEvents: 'auto',
+              background: 'linear-gradient(135deg, #8b5cf6, #a855f7)',
+              boxShadow: '0 8px 24px rgba(139, 92, 246, 0.5), 0 0 0 4px rgba(139, 92, 246, 0.15)',
+              border: '2px solid rgba(255,255,255,0.3)',
+              width: 56,
+              height: 56,
+              borderRadius: 28,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+              animation: 'floatPulse 2s ease-in-out infinite',
+              transition: 'transform 0.3s var(--ease-apple-spring), box-shadow 0.3s var(--ease-apple-spring)',
+            }}
+            onClick={() => { setTab('auction'); }}
+            title="Live Auction"
+          >
+            <GavelSvg size={24} style={{ color: '#fff', filter: 'drop-shadow(0 2px 4px rgba(0,0,0,0.3))' }} />
+            <span style={{
+              position: 'absolute',
+              top: -4,
+              right: -4,
+              background: '#fff',
+              color: '#8b5cf6',
+              borderRadius: 10,
+              padding: '2px 6px',
+              fontSize: 10,
+              fontWeight: 900,
+            }}>
+              LIVE
+            </span>
+          </button>
+        )}
+
+        {/* Quick Actions FAB */}
+        <button
+          type="button"
+          className="il-floating-btn il-floating-fab"
+          style={{
+            pointerEvents: 'auto',
+            background: 'linear-gradient(135deg, #0ea5e9, #38bdf8)',
+            boxShadow: '0 8px 24px rgba(14, 165, 233, 0.5), 0 0 0 4px rgba(14, 165, 233, 0.15)',
+            border: '2px solid rgba(255,255,255,0.3)',
+            width: 56,
+            height: 56,
+            borderRadius: 28,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'pointer',
+            transition: 'transform 0.3s var(--ease-apple-spring), box-shadow 0.3s var(--ease-apple-spring)',
+          }}
+          onClick={() => setShowCreateWizard(true)}
+          title="Quick Actions"
+        >
+          <Plus size={24} style={{ color: '#fff', filter: 'drop-shadow(0 2px 4px rgba(0,0,0,0.3))' }} />
+        </button>
+      </div>
+
+      <style jsx>{`
+        @keyframes floatPulse {
+          0%, 100% { transform: translateY(0) scale(1); }
+          50% { transform: translateY(-6px) scale(1.05); }
+        }
+        .il-floating-btn:hover {
+          transform: scale(1.12) !important;
+          box-shadow: 0 12px 32px rgba(0,0,0,0.4), 0 0 0 6px rgba(255,255,255,0.2) !important;
+        }
+        .il-floating-btn:active {
+          transform: scale(0.95) !important;
+        }
+        @media (max-width: 640px) {
+          .il-floating-actions {
+            bottom: 90px !important;
+            right: 12px !important;
+          }
+          .il-floating-btn {
+            width: 52px !important;
+            height: 52px !important;
+            border-radius: 26px !important;
+          }
+        }
+      `}</style>
     </div>
   );
 }
