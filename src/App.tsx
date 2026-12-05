@@ -6790,7 +6790,7 @@ function AuctionRoomView({
                     {highestTeam ? "LIVE BIDDING AMOUNT" : "OPENING BASE PRICE"}
                   </div>
                   <div style={{ fontSize: 40, fontWeight: 900, color: "#fbbf24", lineHeight: 1.1, marginTop: 4 }}>
-                    {currentBid.toLocaleString()} <span style={{ fontSize: 15, color: "#fde68a" }}>LC</span>
+                    <span className="bid-pop">{currentBid.toLocaleString()}</span> <span style={{ fontSize: 15, color: "#fde68a" }}>LC</span>
                   </div>
                   <div style={{ marginTop: 6, fontSize: 13, fontWeight: 800, color: highestTeam ? highestTeam.color : "#94a3b8" }}>
                     {highestTeam
@@ -6812,7 +6812,7 @@ function AuctionRoomView({
                         style={{ flex: 1, padding: "10px 12px" }}
                         onClick={handleMiddlemanSoldClick}
                       >
-                        <GavelSvg size={15} /> {highestTeamId ? "SOLD! Lock Bid" : "Mark UNSOLD"}
+                        <GavelSvg size={15} className="auction-gavel" /> {highestTeamId ? "SOLD! Lock Bid" : "Mark UNSOLD"}
                       </button>
                       <button
                         type="button"
@@ -12388,7 +12388,7 @@ function WagonWheelCard({ history, innings }: { history: BallEvent[]; innings: 1
         <span style={{ fontSize: 10, color: "var(--muted)" }}>{totalTagged} tagged shots</span>
       </div>
       <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", justifyContent: "center" }}>
-        <svg width="110" height="110" viewBox="0 0 110 110">
+        <svg width="110" height="110" viewBox="0 0 110 110" className="wagon-wheel-spin" style={{ '--deg': `${totalTagged > 0 ? totalTagged * 15 : 360}deg` }}>
           <circle cx="55" cy="55" r="50" fill="rgba(16,185,129,0.16)" stroke="#34d399" strokeWidth="2" />
           <circle cx="55" cy="55" r="28" fill="none" stroke="rgba(255,255,255,0.22)" strokeDasharray="3 3" />
           <rect x="51" y="42" width="8" height="26" rx="2" fill="#fde68a" opacity="0.85" />
@@ -19066,6 +19066,19 @@ function AppInner() {
 
       {/* Main Content */}
       <main className="il-main">
+        {/* Particle atmosphere */}
+        <div className="particle-atmosphere" aria-hidden="true">
+          {Array.from({ length: 12 }).map((_, i) => (
+            <span key={i} className="particle" style={{
+              '--size': `${4 + Math.random() * 6}px`,
+              '--duration': `${15 + Math.random() * 10}s`,
+              '--tx': `${(Math.random() - 0.5) * 100}px`,
+              left: `${Math.random() * 100}%`,
+              background: ['#fbbf24', '#38bdf8', '#34d399', '#fb7185', '#a78bfa'][i % 5],
+              animationDelay: `${Math.random() * 10}s`,
+            }} />
+          ))}
+        </div>
         {updateReady && (
           <div
             style={{
@@ -21232,7 +21245,7 @@ function AppInner() {
                 <div className="il-card il-hero-banner">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                     <div>
-                      <span className="il-pill" style={{ background: "rgba(244,63,94,0.22)", color: "#fda4af" }}>
+                      <span className="il-pill pill-live stadium-roar" style={{ background: "rgba(244,63,94,0.22)", color: "#fda4af" }}>
                         <Activity size={12} /> {lm.isSuperOver ? "SUPER OVER" : "INNINGS " + lm.innings} - {lm.title}
                       </span>
                       <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>{lm.tossInfo}</div>
@@ -21295,7 +21308,7 @@ function AppInner() {
                         {lm.battingTeam} vs {lm.bowlingTeam}
                       </div>
                       <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginTop: 4 }}>
-                        <span style={{ fontSize: 44, fontWeight: 900, lineHeight: 1 }}>
+                        <span style={{ fontSize: 44, fontWeight: 900, lineHeight: 1 }} className="scoreboard-flip">
                           {lm.runs}/{lm.wickets}
                         </span>
                         <span style={{ fontSize: 18, fontWeight: 800, color: "var(--cyan)" }}>
@@ -21392,11 +21405,11 @@ function AppInner() {
                         {recent12.length > 0 && (
                           <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                             <span style={{ fontSize: 9, fontWeight: 900, color: "var(--muted)" }}>LAST 12:</span>
-                            {recent12.map((b) => (
+                            {recent12.map((b, idx) => (
                               <span
                                 key={b.id}
-                                className="il-ball"
-                                style={{ ...renderBallStyle(b), width: 24, height: 24, fontSize: 10 }}
+                                className="il-ball ball-trajectory"
+                                style={{ ...renderBallStyle(b), width: 24, height: 24, fontSize: 10, '--tx': `${idx * 30}px`, '--ty': `-${20 + Math.random() * 10}px` }}
                               >
                                 {renderBallText(b)}
                               </span>
@@ -22373,8 +22386,8 @@ function AppInner() {
                             </span>
                           </div>
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            {ov.balls.map((b) => (
-                              <span key={b.id} className="il-ball" style={renderBallStyle(b)}>
+                            {ov.balls.map((b, idx) => (
+                              <span key={b.id} className="il-ball ball-trajectory" style={{ ...renderBallStyle(b), '--tx': `${idx * 25}px`, '--ty': `-${15 + Math.random() * 10}px` }}>
                                 {renderBallText(b)}
                               </span>
                             ))}
@@ -23938,12 +23951,13 @@ function AppInner() {
                     {chatSearch ? "No matching messages." : "No messages yet. Start the squad chat!"}
                   </div>
                 ) : (
-                  visibleMessages.map((m) => {
+                  visibleMessages.map((m, msgIdx) => {
                     const senderPl = ws.players.find((p) => p.name === m.sender);
                     const hasMention = m.text.includes("@" + authPlayer.name.split(" ")[0]);
                     return (
                       <div
                         key={m.id}
+                        className="commentary-bubble"
                         style={{
                           alignSelf: m.sender === authPlayer.name ? "flex-end" : "flex-start",
                           maxWidth: "88%",
@@ -23955,6 +23969,7 @@ function AppInner() {
                           border: "1px solid " + (hasMention ? "rgba(251,191,36,0.7)" : "var(--border)"),
                           padding: "9px 12px",
                           borderRadius: 12,
+                          animationDelay: `${Math.min(msgIdx * 50, 300)}ms`,
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, fontSize: 11, marginBottom: 3 }}>
@@ -26560,6 +26575,20 @@ function AppInner() {
             style={{ background: fullScreenBg }}
             onClick={() => setCelebration(null)}
           >
+            {/* Firework bursts */}
+            {Array.from({ length: 6 }).map((_, idx) => (
+              <span key={idx} className="firework" style={{
+                position: "absolute",
+                left: `${15 + Math.random() * 70}%`,
+                top: `${20 + Math.random() * 50}%`,
+                width: `${30 + Math.random() * 50}px`,
+                height: `${30 + Math.random() * 50}px`,
+                borderRadius: "50%",
+                background: `radial-gradient(circle, ${confettiPalette[idx % confettiPalette.length]} 0%, transparent 70%)`,
+                animationDelay: `${idx * 0.2}s`,
+              }} />
+            ))}
+
             {/* Sweeping Stadium Floodlight Beams */}
             <div
               style={{
@@ -26592,6 +26621,7 @@ function AppInner() {
             {Array.from({ length: 20 }).map((_, idx) => (
               <span
                 key={idx}
+                className="confetti"
                 style={{
                   position: "absolute",
                   left: ((idx * 5.2) % 96) + 2 + "vw",
@@ -26600,12 +26630,7 @@ function AppInner() {
                   height: idx % 2 === 0 ? 18 : 10,
                   borderRadius: idx % 4 === 0 ? "50%" : "3px",
                   background: confettiPalette[idx % confettiPalette.length],
-                  animation:
-                    "confettiFall " +
-                    (1.5 + (idx % 5) * 0.35) +
-                    "s linear " +
-                    ((idx % 6) * 0.14) +
-                    "s infinite",
+                  animationDelay: `${(idx % 6) * 0.14}s`,
                   pointerEvents: "none",
                 }}
               />
@@ -27866,7 +27891,7 @@ function AppInner() {
             onClick={() => { setTab('auction'); }}
             title="Live Auction"
           >
-            <GavelSvg size={24} style={{ color: '#fff', filter: 'drop-shadow(0 2px 4px rgba(0,0,0,0.3))' }} />
+            <GavelSvg size={24} className="auction-gavel" style={{ color: '#fff', filter: 'drop-shadow(0 2px 4px rgba(0,0,0,0.3))' }} />
             <span style={{
               position: 'absolute',
               top: -4,
